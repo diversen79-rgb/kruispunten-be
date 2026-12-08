@@ -41,7 +41,7 @@ jobs:
       - name: Dependencies installeren
         run: |
           python -m pip install --upgrade pip
-          pip install osmium scipy numpy rasterio requests
+          pip install osmium scipy numpy rasterio requests pillow
 
       - name: Dataset voor België genereren
         run: python build_dataset.py
@@ -51,6 +51,7 @@ jobs:
           mkdir -p _site
           cp index.html _site/
           cp belgium_intersections.json _site/
+          cp *.png _site/ || true
 
       - name: GitHub Pages configureren
         uses: actions/configure-pages@v5
