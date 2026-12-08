@@ -178,4 +178,4 @@ def main():
 
     # Genereer de volledige kaartlagen voor lampen en gebouwen
     save_points_overlay(handler.lamps, "lamps_overlay.png", [255, 230, 0, 220], thicken=True)
-    save_points_overlay(handler.buildings, "buildings_overlay.png", [56
+    save_points_overlay(handler.buildings, "buildings_overlay.png", [56, 189, 248, 170], thicken=False)
