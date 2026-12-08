@@ -3,7 +3,6 @@ import math
 import glob
 import os
 import socket
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import numpy as np
 import osmium
@@ -24,12 +23,8 @@ except ImportError:
 PBF_URL = "https://download.geofabrik.de/europe/belgium-latest.osm.pbf"
 PBF_FILE = "belgium-latest.osm.pbf"
 VIIRS_DIR = "viirs"
+MAPILLARY_CACHE = "mapillary_cache.json"
 OUTPUT_JSON = "belgium_intersections.json"
-
-MAPILLARY_TOKEN = os.environ.get(
-    "MAPILLARY_TOKEN",
-    "MLY|29133383529694952|6c18522b1a1d443a9624c23e54a866e4",
-).strip()
 
 SPW_MAPSERVER_URL = "https://geoservices.wallonie.be/arcgis/rest/services/MOBILITE/RES_ROUTIER_REGIONAL_PMQ/MapServer"
 
@@ -168,59 +163,20 @@ def fetch_awv_flanders_signals():
 
 
 def fetch_mapillary_traffic_lights():
-    """Haalt AI-gedetecteerde verkeerslichten op via Mapillary API v4 (apart van OSM/SPW/AWV)."""
-    if not MAPILLARY_TOKEN:
-        print("Geen MAPILLARY_TOKEN ingesteld; Mapillary-laag wordt overgeslagen.")
+    """Leest de wekelijks gesynchroniseerde Mapillary-detecties uit mapillary_cache.json."""
+    if not os.path.exists(MAPILLARY_CACHE):
+        print(f"Geen {MAPILLARY_CACHE} gevonden; draai eerst de workflow 'Update Mapillary Cache'.")
         return []
 
-    print("Mapillary AI-verkeerslichten ophalen voor België...")
-    url = "https://graph.mapillary.com/map_features"
-    obj_values = ",".join([
-        "object--traffic-light--general-upright",
-        "object--traffic-light--general-horizontal",
-        "object--traffic-light--general-single",
-        "object--traffic-light--other",
-    ])
-
-    # Deel België op in vakjes van 0.09° x 0.09° (< 0.01 sq deg limiet van Mapillary)
-    step = 0.09
-    bboxes = []
-    lat = 49.45
-    while lat < 51.55:
-        lon = 2.50
-        while lon < 6.45:
-            bboxes.append((lon, lat, min(lon + step, 6.45), min(lat + step, 51.55)))
-            lon += step
-        lat += step
-
-    def query_box(box):
-        pts = []
-        params = {
-            "access_token": MAPILLARY_TOKEN,
-            "fields": "geometry",
-            "bbox": f"{box[0]:.4f},{box[1]:.4f},{box[2]:.4f},{box[3]:.4f}",
-            "object_values": obj_values,
-            "limit": 2000,
-        }
-        try:
-            r = requests.get(url, params=params, timeout=25)
-            if r.status_code == 200:
-                for item in r.json().get("data", []):
-                    coords = (item.get("geometry") or {}).get("coordinates")
-                    if coords and len(coords) >= 2:
-                        pts.append((float(coords[1]), float(coords[0])))
-        except Exception:
-            pass
+    try:
+        with open(MAPILLARY_CACHE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        pts = [(float(p[0]), float(p[1])) for p in data.get("points", [])]
+        print(f"Mapillary cache ingelezen ({data.get('updated_at', '?')}): {len(pts)} detecties.")
         return pts
-
-    signals = []
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        futures = [pool.submit(query_box, b) for b in bboxes]
-        for f in as_completed(futures):
-            signals.extend(f.result())
-
-    print(f"Mapillary: {len(signals)} ruwe verkeerslicht-detecties opgehaald.")
-    return signals
+    except Exception as e:
+        print(f"Waarschuwing: kon {MAPILLARY_CACHE} niet inlezen ({e}).")
+        return []
 
 
 class BelgiumExtractor(osmium.SimpleHandler):
@@ -394,7 +350,7 @@ def main():
     enrich_clusters(clusters, lamp_tree, bldg_tree, viirs_file)
     print(f"Unieke kruispunten (OSM + SPW + AWV): {len(clusters)}")
 
-    # 2. Aparte Mapillary-laag
+    # 2. Aparte Mapillary-laag (uit mapillary_cache.json)
     mly_raw = fetch_mapillary_traffic_lights()
     mly_clusters = cluster_signals(mly_raw, CLUSTER_RADIUS_M)
     enrich_clusters(mly_clusters, lamp_tree, bldg_tree, viirs_file)
