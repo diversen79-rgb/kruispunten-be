@@ -2,12 +2,18 @@ import json
 import math
 import glob
 import os
+import socket
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import numpy as np
 import osmium
 import requests
+import urllib3.util.connection
 from PIL import Image
 from scipy.spatial import cKDTree
+
+# Forceer IPv4 om verbindingsfouten (Network is unreachable) op GitHub-runners te voorkomen
+urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
 
 try:
     import rasterio
@@ -20,8 +26,12 @@ PBF_FILE = "belgium-latest.osm.pbf"
 VIIRS_DIR = "viirs"
 OUTPUT_JSON = "belgium_intersections.json"
 
+MAPILLARY_TOKEN = os.environ.get(
+    "MAPILLARY_TOKEN",
+    "MLY|29133383529694952|6c18522b1a1d443a9624c23e54a866e4",
+).strip()
+
 SPW_MAPSERVER_URL = "https://geoservices.wallonie.be/arcgis/rest/services/MOBILITE/RES_ROUTIER_REGIONAL_PMQ/MapServer"
-AWV_WFS_URL = "https://geoserver.gis.cloud.mow.vlaanderen.be/geoserver/mow/wfs"
 
 CLUSTER_RADIUS_M = 60.0
 SEARCH_RADIUS_M = 150.0
@@ -58,7 +68,6 @@ def fetch_spw_wallonia_signals():
         meta = requests.get(f"{SPW_MAPSERVER_URL}?f=json", timeout=30).json()
         layers = meta.get("layers", [])
 
-        # Zoek de laag voor Croisements of Carrefours tricolores
         target_ids = [
             l["id"] for l in layers
             if any(k in l.get("name", "").lower() for k in ("croisement", "tricolore", "carrefour"))
@@ -87,7 +96,6 @@ def fetch_spw_wallonia_signals():
                 for feat in features:
                     attrs = feat.get("attributes", {})
                     geom = feat.get("geometry", {})
-                    # Filter op 'tricolore' in de attributen (bijv. 'Carrefour tricolore')
                     attr_text = " ".join(str(v).lower() for v in attrs.values() if v is not None)
                     if "tricolore" in attr_text or "feu" in attr_text:
                         x, y = geom.get("x"), geom.get("y")
@@ -159,6 +167,62 @@ def fetch_awv_flanders_signals():
     return signals
 
 
+def fetch_mapillary_traffic_lights():
+    """Haalt AI-gedetecteerde verkeerslichten op via Mapillary API v4 (apart van OSM/SPW/AWV)."""
+    if not MAPILLARY_TOKEN:
+        print("Geen MAPILLARY_TOKEN ingesteld; Mapillary-laag wordt overgeslagen.")
+        return []
+
+    print("Mapillary AI-verkeerslichten ophalen voor België...")
+    url = "https://graph.mapillary.com/map_features"
+    obj_values = ",".join([
+        "object--traffic-light--general-upright",
+        "object--traffic-light--general-horizontal",
+        "object--traffic-light--general-single",
+        "object--traffic-light--other",
+    ])
+
+    # Deel België op in vakjes van 0.09° x 0.09° (< 0.01 sq deg limiet van Mapillary)
+    step = 0.09
+    bboxes = []
+    lat = 49.45
+    while lat < 51.55:
+        lon = 2.50
+        while lon < 6.45:
+            bboxes.append((lon, lat, min(lon + step, 6.45), min(lat + step, 51.55)))
+            lon += step
+        lat += step
+
+    def query_box(box):
+        pts = []
+        params = {
+            "access_token": MAPILLARY_TOKEN,
+            "fields": "geometry",
+            "bbox": f"{box[0]:.4f},{box[1]:.4f},{box[2]:.4f},{box[3]:.4f}",
+            "object_values": obj_values,
+            "limit": 2000,
+        }
+        try:
+            r = requests.get(url, params=params, timeout=25)
+            if r.status_code == 200:
+                for item in r.json().get("data", []):
+                    coords = (item.get("geometry") or {}).get("coordinates")
+                    if coords and len(coords) >= 2:
+                        pts.append((float(coords[1]), float(coords[0])))
+        except Exception:
+            pass
+        return pts
+
+    signals = []
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futures = [pool.submit(query_box, b) for b in bboxes]
+        for f in as_completed(futures):
+            signals.extend(f.result())
+
+    print(f"Mapillary: {len(signals)} ruwe verkeerslicht-detecties opgehaald.")
+    return signals
+
+
 class BelgiumExtractor(osmium.SimpleHandler):
     def __init__(self):
         super().__init__()
@@ -199,6 +263,8 @@ def latlon_to_xyz(coords):
 
 
 def cluster_signals(signals, radius_m):
+    if not signals:
+        return []
     xyz = latlon_to_xyz(signals)
     tree = cKDTree(xyz)
     visited = set()
@@ -223,6 +289,29 @@ def cluster_signals(signals, radius_m):
         clusters.append({"lat": avg_lat, "lon": avg_lon, "s": len(group)})
 
     return clusters
+
+
+def enrich_clusters(clusters, lamp_tree, bldg_tree, viirs_file):
+    """Voegt lampen, gebouwen en VIIRS-waarden toe aan een lijst met geclusterde kruispunten."""
+    if not clusters:
+        return
+    cluster_xyz = latlon_to_xyz([(c["lat"], c["lon"]) for c in clusters])
+    for idx, c in enumerate(clusters):
+        pt = cluster_xyz[idx]
+        c["l"] = len(lamp_tree.query_ball_point(pt, SEARCH_RADIUS_M)) if lamp_tree else 0
+        c["b"] = len(bldg_tree.query_ball_point(pt, SEARCH_RADIUS_M)) if bldg_tree else 0
+        c["v"] = None
+
+    if viirs_file and HAS_RASTERIO:
+        with rasterio.open(viirs_file) as src:
+            lon_lat = [(c["lon"], c["lat"]) for c in clusters]
+            for c, val in zip(clusters, src.sample(lon_lat)):
+                v = float(val[0])
+                c["v"] = round(max(0.0, v), 2) if not math.isnan(v) else None
+
+    for c in clusters:
+        c["lat"] = round(c["lat"], 5)
+        c["lon"] = round(c["lon"], 5)
 
 
 def save_points_overlay(coords, filename, rgba_color, thicken=False):
@@ -283,7 +372,7 @@ def main():
     handler.apply_file(PBF_FILE, locations=True)
     print(f"OSM: {len(handler.signals)} verkeerslichten, {len(handler.lamps)} lampen, {len(handler.buildings)} gebouwen.")
 
-    # Voeg officiële overheidsdatabanken (Wallonië SPW + Vlaanderen AWV) toe
+    # Officiële overheidsdatabanken (Wallonië SPW + Vlaanderen AWV)
     spw_signals = fetch_spw_wallonia_signals()
     awv_signals = fetch_awv_flanders_signals()
     all_signals = handler.signals + spw_signals + awv_signals
@@ -292,35 +381,24 @@ def main():
     save_points_overlay(handler.lamps, "lamps_overlay.png", [255, 230, 0, 220], thicken=True)
     save_points_overlay(handler.buildings, "buildings_overlay.png", [56, 189, 248, 170], thicken=False)
 
-    print("Kruispunten clusteren...")
-    clusters = cluster_signals(all_signals, CLUSTER_RADIUS_M)
-    print(f"Unieke kruispunten: {len(clusters)}")
-
-    cluster_xyz = latlon_to_xyz([(c["lat"], c["lon"]) for c in clusters])
     lamp_tree = cKDTree(latlon_to_xyz(handler.lamps)) if handler.lamps else None
     bldg_tree = cKDTree(latlon_to_xyz(handler.buildings)) if handler.buildings else None
 
-    for idx, c in enumerate(clusters):
-        pt = cluster_xyz[idx]
-        c["l"] = len(lamp_tree.query_ball_point(pt, SEARCH_RADIUS_M)) if lamp_tree else 0
-        c["b"] = len(bldg_tree.query_ball_point(pt, SEARCH_RADIUS_M)) if bldg_tree else 0
-        c["v"] = None
-
     viirs_file = get_newest_viirs_tif()
-    viirs_name = None
-    viirs_bounds = None
-    if viirs_file and HAS_RASTERIO:
-        viirs_name = os.path.basename(viirs_file)
-        viirs_bounds = save_viirs_overlay(viirs_file, "viirs_overlay.png")
-        with rasterio.open(viirs_file) as src:
-            lon_lat = [(c["lon"], c["lat"]) for c in clusters]
-            for c, val in zip(clusters, src.sample(lon_lat)):
-                v = float(val[0])
-                c["v"] = round(max(0.0, v), 2) if not math.isnan(v) else None
+    viirs_name = os.path.basename(viirs_file) if viirs_file and HAS_RASTERIO else None
+    viirs_bounds = save_viirs_overlay(viirs_file, "viirs_overlay.png") if viirs_name else None
 
-    for c in clusters:
-        c["lat"] = round(c["lat"], 5)
-        c["lon"] = round(c["lon"], 5)
+    # 1. Hoofdlaag (OSM + SPW + AWV)
+    print("Kruispunten clusteren (OSM + SPW + AWV)...")
+    clusters = cluster_signals(all_signals, CLUSTER_RADIUS_M)
+    enrich_clusters(clusters, lamp_tree, bldg_tree, viirs_file)
+    print(f"Unieke kruispunten (OSM + SPW + AWV): {len(clusters)}")
+
+    # 2. Aparte Mapillary-laag
+    mly_raw = fetch_mapillary_traffic_lights()
+    mly_clusters = cluster_signals(mly_raw, CLUSTER_RADIUS_M)
+    enrich_clusters(mly_clusters, lamp_tree, bldg_tree, viirs_file)
+    print(f"Unieke Mapillary-kruispunten: {len(mly_clusters)}")
 
     output = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -329,6 +407,8 @@ def main():
         "viirs_bounds": viirs_bounds,
         "count": len(clusters),
         "intersections": clusters,
+        "mapillary_count": len(mly_clusters),
+        "mapillary_intersections": mly_clusters,
     }
 
     with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
