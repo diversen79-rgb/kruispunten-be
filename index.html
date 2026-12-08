@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Verlaten Kruispunten België (Live Dataset)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { display: flex; flex-direction: column; height: 100dvh; background: #121212; color: #eee; overflow: hidden; }
+    
+    #controls {
+      background: #1e1e1e;
+      padding: 10px 12px;
+      border-bottom: 1px solid #333;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      z-index: 1000;
+    }
+
+    .btn {
+      background: #2563eb; color: #fff; border: none; padding: 7px 12px;
+      border-radius: 6px; font-weight: 600; font-size: 13px; cursor: pointer;
+    }
+    .btn-sec { background: #333; color: #ddd; }
+    .btn:disabled { background: #444; cursor: not-allowed; }
+
+    .slider-group {
+      display: flex; align-items: center; gap: 6px; font-size: 12px;
+      background: #2a2a2a; padding: 5px 9px; border-radius: 6px;
+    }
+    .slider-group input[type="range"] { width: 75px; accent-color: #3b82f6; }
+    .val { font-weight: bold; color: #60a5fa; min-width: 28px; text-align: right; }
+
+    #status { font-size: 12px; color: #aaa; margin-left: auto; }
+    #map { flex: 1; width: 100%; }
+
+    .popup-content { color: #111; font-size: 13px; line-height: 1.45; min-width: 210px; }
+    .popup-content h4 { margin-bottom: 6px; font-size: 14px; }
+    .popup-links { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .popup-links a {
+      display: block; text-align: center; padding: 6px 8px; border-radius: 4px;
+      text-decoration: none; font-weight: 600; font-size: 12px; color: #fff;
+    }
+    .link-sv { background: #ea580c; }
+    .link-nav { background: #2563eb; }
+    .link-lp { background: #4f46e5; }
+
+    @media (max-width: 640px) {
+      .slider-group { flex: 1 1 46%; justify-content: space-between; }
+      #status { width: 100%; margin-left: 0; text-align: center; }
+    }
+  </style>
+</head>
+<body>
+
+<div id="controls">
+  <button id="btnLocate" class="btn">📍 Mijn locatie</button>
+  <button id="btnExport" class="btn btn-sec" disabled>⬇️ KML</button>
+
+  <div class="slider-group">
+    <label for="maxViirs">Max. VIIRS:</label>
+    <input type="range" id="maxViirs" min="0" max="50" step="0.5" value="5" />
+    <span id="valViirs" class="val">5.0</span>
+  </div>
+
+  <div class="slider-group">
+    <label for="maxLamps">Max. lampen:</label>
+    <input type="range" id="maxLamps" min="0" max="15" value="0" />
+    <span id="valLamps" class="val">0</span>
+  </div>
+
+  <div class="slider-group">
+    <label for="maxBuildings">Max. gebouwen:</label>
+    <input type="range" id="maxBuildings" min="0" max="30" value="3" />
+    <span id="valBuildings" class="val">3</span>
+  </div>
+
+  <div id="status">⏳ Dataset laden...</div>
+</div>
+
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  const map = L.map('map', { preferCanvas: true }).setView([50.55, 4.45], 8);
+
+  const darkLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    attribution: '&copy; OSM &copy; CARTO', maxZoom: 19
+  }).addTo(map);
+  const satLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '&copy; Esri', maxZoom: 19
+  });
+  const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OSM', maxZoom: 19
+  });
+
+  L.control.layers({ "Donker": darkLayer, "Satelliet": satLayer, "OSM": osmLayer }).addTo(map);
+
+  const markersLayer = L.layerGroup().addTo(map);
+  let allIntersections = [];
+  let filteredIntersections = [];
+  let datasetMeta = "";
+  let hasViirs = false;
+
+  const maxViirsSlider = document.getElementById('maxViirs');
+  const maxLampsSlider = document.getElementById('maxLamps');
+  const maxBuildingsSlider = document.getElementById('maxBuildings');
+  const valViirs = document.getElementById('valViirs');
+  const valLamps = document.getElementById('valLamps');
+  const valBuildings = document.getElementById('valBuildings');
+  const statusEl = document.getElementById('status');
+  const btnExport = document.getElementById('btnExport');
+
+  // Laad het gegenereerde JSON-bestand (met cache-buster zodat je altijd de nieuwste versie ziet)
+  async function loadDataset() {
+    try {
+      const res = await fetch(`belgium_intersections.json?t=${Date.now()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+
+      allIntersections = data.intersections || [];
+      hasViirs = Boolean(data.viirs_source);
+      datasetMeta = `Data: ${data.generated_at}`;
+
+      if (!hasViirs) {
+        maxViirsSlider.disabled = true;
+        valViirs.textContent = "n.v.t.";
+      }
+
+      applyFilters();
+    } catch (err) {
+      statusEl.textContent = `❌ Kan belgium_intersections.json niet laden (${err.message})`;
+    }
+  }
+
+  function applyFilters() {
+    const maxV = parseFloat(maxViirsSlider.value);
+    const maxL = parseInt(maxLampsSlider.value, 10);
+    const maxB = parseInt(maxBuildingsSlider.value, 10);
+
+    if (hasViirs) valViirs.textContent = maxV.toFixed(1);
+    valLamps.textContent = maxL;
+    valBuildings.textContent = maxB;
+
+    markersLayer.clearLayers();
+    filteredIntersections = allIntersections.filter(i => {
+      const viirsOk = !hasViirs || i.v === null || i.v <= maxV;
+      return viirsOk && i.l <= maxL && i.b <= maxB;
+    });
+
+    for (const inter of filteredIntersections) {
+      const isUltraDark = (inter.l === 0 && inter.b === 0 && (!hasViirs || (inter.v !== null && inter.v <= 2)));
+      const color = isUltraDark ? '#22c55e' : '#f59e0b';
+
+      const marker = L.circleMarker([inter.lat, inter.lon], {
+        radius: 6, fillColor: color, color: '#fff', weight: 1.5, opacity: 1, fillOpacity: 0.9
+      });
+
+      const svUrl = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${inter.lat},${inter.lon}`;
+      const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${inter.lat},${inter.lon}`;
+      const lpUrl = `https://www.lightpollutionmap.info/#zoom=13&lat=${inter.lat}&lon=${inter.lon}`;
+
+      marker.bindPopup(`
+        <div class="popup-content">
+          <h4>Kruispunt (${inter.lat}, ${inter.lon})</h4>
+          <div>🌌 VIIRS licht: <b>${inter.v !== null ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
+          <div>🚦 Verkeerslicht-nodes: <b>${inter.s}</b></div>
+          <div>💡 Lampen (150m): <b>${inter.l}</b></div>
+          <div>🏠 Gebouwen (150m): <b>${inter.b}</b></div>
+          <div class="popup-links">
+            <a href="${svUrl}" target="_blank" class="link-sv">👁️ Open Street View</a>
+            <a href="${navUrl}" target="_blank" class="link-nav">🚗 Navigeer (Google Maps)</a>
+            <a href="${lpUrl}" target="_blank" class="link-lp">🌌 Check Lichtvervuiling</a>
+          </div>
+        </div>
+      `);
+
+      marker.addTo(markersLayer);
+    }
+
+    btnExport.disabled = filteredIntersections.length === 0;
+    statusEl.textContent = `✅ ${filteredIntersections.length} / ${allIntersections.length} kruispunten | ${datasetMeta}`;
+  }
+
+  btnExport.addEventListener('click', () => {
+    let kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Verlaten Kruispunten BE</name>\n`;
+    filteredIntersections.forEach((i, idx) => {
+      kml += `  <Placemark><name>KP ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
+    });
+    kml += `</Document></kml>`;
+    const blob = new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'verlaten-kruispunten-be.kml';
+    a.click();
+  });
+
+  document.getElementById('btnLocate').addEventListener('click', () => {
+    if (!navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(pos => {
+      map.setView([pos.coords.latitude, pos.coords.longitude], 11);
+    });
+  });
+
+  maxViirsSlider.addEventListener('input', applyFilters);
+  maxLampsSlider.addEventListener('input', applyFilters);
+  maxBuildingsSlider.addEventListener('input', applyFilters);
+
+  loadDataset();
+</script>
+
+</body>
+</html>
