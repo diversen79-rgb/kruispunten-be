@@ -8,7 +8,7 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     body { display: flex; flex-direction: column; height: 100dvh; background: #121212; color: #eee; overflow: hidden; }
-    
+
     #controls {
       background: #1e1e1e; padding: 10px 12px; border-bottom: 1px solid #333;
       display: flex; flex-wrap: wrap; gap: 8px; align-items: center; z-index: 1000;
@@ -79,6 +79,11 @@
     <span id="valBuildings" class="val">5</span>
   </div>
 
+  <div class="filter-group inactive" id="grpMapillary">
+    <input type="checkbox" id="chkMapillary" title="Mapillary Traffic Lights aan/uit" />
+    <label for="chkMapillary">📸 Mapillary</label>
+  </div>
+
   <div id="status">⏳ Dataset laden...</div>
 </div>
 
@@ -99,20 +104,25 @@
   });
 
   const markersLayer = L.layerGroup().addTo(map);
+  const mapillaryLayer = L.layerGroup();
+
   const layerControl = L.control.layers(
     { "Donker (OSM)": darkLayer, "Satelliet": satLayer, "OSM Licht": osmLayer },
-    { "🚦 Kruispunten": markersLayer },
+    { "🚦 Kruispunten (OSM/SPW/AWV)": markersLayer, "📸 Mapillary Traffic Lights": mapillaryLayer },
     { collapsed: false }
   ).addTo(map);
 
   let allIntersections = [];
   let filteredIntersections = [];
+  let mapillaryIntersections = [];
+  let filteredMapillary = [];
   let datasetMeta = "";
   let hasViirs = false;
 
   const chkViirs = document.getElementById('chkViirs');
   const chkLamps = document.getElementById('chkLamps');
   const chkBuildings = document.getElementById('chkBuildings');
+  const chkMapillary = document.getElementById('chkMapillary');
   const maxViirsSlider = document.getElementById('maxViirs');
   const maxLampsSlider = document.getElementById('maxLamps');
   const maxBuildingsSlider = document.getElementById('maxBuildings');
@@ -130,10 +140,10 @@
       const data = await res.json();
 
       allIntersections = data.intersections || [];
+      mapillaryIntersections = data.mapillary_intersections || [];
       hasViirs = Boolean(data.viirs_source);
       datasetMeta = `Data: ${data.generated_at}`;
 
-      // Volledige kaartlagen toevoegen aan het lagenmenu (apart aan/uit te zetten)
       if (data.viirs_bounds) {
         const viirsOverlay = L.imageOverlay(`viirs_overlay.png?t=${t}`, data.viirs_bounds, { opacity: 0.65 });
         layerControl.addOverlay(viirsOverlay, "🌌 VIIRS Lichtvervuiling");
@@ -151,16 +161,28 @@
         valViirs.textContent = "n.v.t.";
       }
 
+      if (mapillaryIntersections.length === 0) {
+        chkMapillary.disabled = true;
+      }
+
       applyFilters();
     } catch (err) {
       statusEl.textContent = `❌ Fout bij laden (${err.message})`;
     }
   }
 
+  function passesFilters(i, maxV, maxL, maxB) {
+    if (chkViirs.checked && hasViirs && i.v !== null && i.v > maxV) return false;
+    if (chkLamps.checked && i.l > maxL) return false;
+    if (chkBuildings.checked && i.b > maxB) return false;
+    return true;
+  }
+
   function applyFilters() {
     document.getElementById('grpViirs').classList.toggle('inactive', !chkViirs.checked);
     document.getElementById('grpLamps').classList.toggle('inactive', !chkLamps.checked);
     document.getElementById('grpBuildings').classList.toggle('inactive', !chkBuildings.checked);
+    document.getElementById('grpMapillary').classList.toggle('inactive', !chkMapillary.checked);
 
     const maxV = parseFloat(maxViirsSlider.value);
     const maxL = parseInt(maxLampsSlider.value, 10);
@@ -170,13 +192,9 @@
     valLamps.textContent = maxL;
     valBuildings.textContent = maxB;
 
+    // 1. Hoofdlaag (OSM + SPW + AWV)
     markersLayer.clearLayers();
-    filteredIntersections = allIntersections.filter(i => {
-      if (chkViirs.checked && hasViirs && i.v !== null && i.v > maxV) return false;
-      if (chkLamps.checked && i.l > maxL) return false;
-      if (chkBuildings.checked && i.b > maxB) return false;
-      return true;
-    });
+    filteredIntersections = allIntersections.filter(i => passesFilters(i, maxV, maxL, maxB));
 
     for (const inter of filteredIntersections) {
       const isUltraDark = (inter.l === 0 && inter.b === 0 && (!hasViirs || (inter.v !== null && inter.v <= 3)));
@@ -208,14 +226,57 @@
       marker.addTo(markersLayer);
     }
 
-    btnExport.disabled = filteredIntersections.length === 0;
-    statusEl.textContent = `✅ ${filteredIntersections.length} / ${allIntersections.length} kruispunten | ${datasetMeta}`;
+    // 2. Aparte Mapillary-laag
+    mapillaryLayer.clearLayers();
+    filteredMapillary = [];
+
+    if (chkMapillary.checked) {
+      if (!map.hasLayer(mapillaryLayer)) mapillaryLayer.addTo(map);
+      filteredMapillary = mapillaryIntersections.filter(i => passesFilters(i, maxV, maxL, maxB));
+
+      for (const inter of filteredMapillary) {
+        const marker = L.circleMarker([inter.lat, inter.lon], {
+          radius: 5, fillColor: '#d946ef', color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
+        });
+
+        const svUrl = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${inter.lat},${inter.lon}`;
+        const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${inter.lat},${inter.lon}`;
+        const lpUrl = `https://www.lightpollutionmap.info/#zoom=13&lat=${inter.lat}&lon=${inter.lon}`;
+
+        marker.bindPopup(`
+          <div class="popup-content">
+            <h4>📸 Mapillary Traffic Light</h4>
+            <div>🌌 VIIRS licht: <b>${inter.v !== null ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
+            <div>🚦 AI-detecties: <b>${inter.s}</b></div>
+            <div>💡 Lampen (150m): <b>${inter.l}</b></div>
+            <div>🏠 Gebouwen (150m): <b>${inter.b}</b></div>
+            <div class="popup-links">
+              <a href="${svUrl}" target="_blank" class="link-sv">👁️ Open Street View</a>
+              <a href="${navUrl}" target="_blank" class="link-nav">🚗 Navigeer (Google Maps)</a>
+              <a href="${lpUrl}" target="_blank" class="link-lp">🌌 Check Lichtvervuiling</a>
+            </div>
+          </div>
+        `);
+
+        marker.addTo(mapillaryLayer);
+      }
+    } else if (map.hasLayer(mapillaryLayer)) {
+      map.removeLayer(mapillaryLayer);
+    }
+
+    const totalVisible = filteredIntersections.length + filteredMapillary.length;
+    btnExport.disabled = totalVisible === 0;
+    const mlyText = chkMapillary.checked ? ` + ${filteredMapillary.length} Mapillary` : '';
+    statusEl.textContent = `✅ ${filteredIntersections.length}/${allIntersections.length}${mlyText} | ${datasetMeta}`;
   }
 
   btnExport.addEventListener('click', () => {
     let kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Verlaten Kruispunten BE</name>\n`;
     filteredIntersections.forEach((i, idx) => {
       kml += `  <Placemark><name>KP ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
+    });
+    filteredMapillary.forEach((i, idx) => {
+      kml += `  <Placemark><name>MLY ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
     });
     kml += `</Document></kml>`;
     const blob = new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' });
@@ -232,7 +293,7 @@
     });
   });
 
-  [chkViirs, chkLamps, chkBuildings].forEach(el => el.addEventListener('change', applyFilters));
+  [chkViirs, chkLamps, chkBuildings, chkMapillary].forEach(el => el.addEventListener('change', applyFilters));
   [maxViirsSlider, maxLampsSlider, maxBuildingsSlider].forEach(el => el.addEventListener('input', () => {
     if (el === maxViirsSlider && !chkViirs.disabled) chkViirs.checked = true;
     if (el === maxLampsSlider) chkLamps.checked = true;
