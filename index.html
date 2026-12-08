@@ -52,6 +52,7 @@
       .slider-group { flex: 1 1 46%; justify-content: space-between; }
       #status { width: 100%; margin-left: 0; text-align: center; }
     }
+  .dark-tiles { filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%); }
   </style>
 </head>
 <body>
@@ -87,8 +88,8 @@
 <script>
   const map = L.map('map', { preferCanvas: true }).setView([50.55, 4.45], 8);
 
-  const darkLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-    attribution: '&copy; OSM &copy; CARTO', maxZoom: 19
+  const darkLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; OpenStreetMap', maxZoom: 19, className: 'dark-tiles'
   }).addTo(map);
   const satLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
     attribution: '&copy; Esri', maxZoom: 19
