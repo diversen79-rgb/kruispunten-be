@@ -107,35 +107,55 @@ def fetch_spw_wallonia_signals():
 def fetch_awv_flanders_signals():
     """Haalt officiële Vlaamse verkeerslichten (mow:vri_public) op via AWV WFS."""
     signals = []
-    try:
-        print("Officiële Vlaamse AWV-verkeerslichten (VRI) ophalen...")
-        params = {
-            "service": "WFS",
-            "version": "2.0.0",
-            "request": "GetFeature",
-            "typeNames": "mow:vri_public",
-            "outputFormat": "application/json",
-            "srsName": "EPSG:4326",
-        }
-        res = requests.get(AWV_WFS_URL, params=params, timeout=60).json()
-        for feat in res.get("features", []):
-            geom = feat.get("geometry") or {}
-            coords = geom.get("coordinates")
-            gtype = geom.get("type")
-            if not coords:
-                continue
-            if gtype == "Point":
-                lon, lat = coords[0], coords[1]
-                if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
-                    signals.append((float(lat), float(lon)))
-            elif gtype == "MultiPoint" and len(coords) > 0:
-                lon, lat = coords[0][0], coords[0][1]
-                if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
-                    signals.append((float(lat), float(lon)))
+    endpoints = [
+        "https://geoserver.gis.cloud.mow.vlaanderen.be/geoserver/wfs",
+        "https://geoserver.gis.cloud.mow.vlaanderen.be/geoserver/mow/wfs",
+    ]
+    formats = ["application/json", "json"]
+    headers = {"User-Agent": "kruispunten-be/1.0"}
 
-        print(f"AWV Vlaanderen: {len(signals)} verkeerslichten opgehaald.")
-    except Exception as e:
-        print(f"Waarschuwing: AWV Vlaanderen ophalen mislukt ({e}).")
+    print("Officiële Vlaamse AWV-verkeerslichten (VRI) ophalen...")
+    last_error = ""
+
+    for url in endpoints:
+        for fmt in formats:
+            try:
+                params = {
+                    "service": "WFS",
+                    "version": "2.0.0",
+                    "request": "GetFeature",
+                    "typeNames": "mow:vri_public",
+                    "outputFormat": fmt,
+                    "srsName": "EPSG:4326",
+                }
+                r = requests.get(url, params=params, headers=headers, timeout=60)
+                if r.status_code != 200 or not r.text.strip().startswith("{"):
+                    last_error = f"{url} ({fmt}) -> HTTP {r.status_code}: {r.text[:160].strip()}"
+                    continue
+
+                res = r.json()
+                for feat in res.get("features", []):
+                    geom = feat.get("geometry") or {}
+                    coords = geom.get("coordinates")
+                    gtype = geom.get("type")
+                    if not coords:
+                        continue
+                    if gtype == "Point":
+                        lon, lat = coords[0], coords[1]
+                        if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
+                            signals.append((float(lat), float(lon)))
+                    elif gtype == "MultiPoint" and len(coords) > 0:
+                        lon, lat = coords[0][0], coords[0][1]
+                        if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
+                            signals.append((float(lat), float(lon)))
+
+                if signals:
+                    print(f"AWV Vlaanderen: {len(signals)} verkeerslichten opgehaald via {url} ({fmt}).")
+                    return signals
+            except Exception as e:
+                last_error = f"{url} ({fmt}) -> {e}"
+
+    print(f"Waarschuwing: AWV Vlaanderen ophalen mislukt. Laatste reactie: {last_error}")
     return signals
 
 
