@@ -179,3 +179,51 @@ def main():
     # Genereer de volledige kaartlagen voor lampen en gebouwen
     save_points_overlay(handler.lamps, "lamps_overlay.png", [255, 230, 0, 220], thicken=True)
     save_points_overlay(handler.buildings, "buildings_overlay.png", [56, 189, 248, 170], thicken=False)
+
+    print("Kruispunten clusteren...")
+    clusters = cluster_signals(handler.signals, CLUSTER_RADIUS_M)
+    print(f"Unieke kruispunten: {len(clusters)}")
+
+    cluster_xyz = latlon_to_xyz([(c["lat"], c["lon"]) for c in clusters])
+    lamp_tree = cKDTree(latlon_to_xyz(handler.lamps)) if handler.lamps else None
+    bldg_tree = cKDTree(latlon_to_xyz(handler.buildings)) if handler.buildings else None
+
+    for idx, c in enumerate(clusters):
+        pt = cluster_xyz[idx]
+        c["l"] = len(lamp_tree.query_ball_point(pt, SEARCH_RADIUS_M)) if lamp_tree else 0
+        c["b"] = len(bldg_tree.query_ball_point(pt, SEARCH_RADIUS_M)) if bldg_tree else 0
+        c["v"] = None
+
+    viirs_file = get_newest_viirs_tif()
+    viirs_name = None
+    viirs_bounds = None
+    if viirs_file and HAS_RASTERIO:
+        viirs_name = os.path.basename(viirs_file)
+        viirs_bounds = save_viirs_overlay(viirs_file, "viirs_overlay.png")
+        with rasterio.open(viirs_file) as src:
+            lon_lat = [(c["lon"], c["lat"]) for c in clusters]
+            for c, val in zip(clusters, src.sample(lon_lat)):
+                v = float(val[0])
+                c["v"] = round(max(0.0, v), 2) if not math.isnan(v) else None
+
+    for c in clusters:
+        c["lat"] = round(c["lat"], 5)
+        c["lon"] = round(c["lon"], 5)
+
+    output = {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "viirs_source": viirs_name,
+        "overlay_bounds": [[BE_SOUTH, BE_WEST], [BE_NORTH, BE_EAST]],
+        "viirs_bounds": viirs_bounds,
+        "count": len(clusters),
+        "intersections": clusters,
+    }
+
+    with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
+        json.dump(output, f, separators=(",", ":"))
+
+    print(f"Klaar! {OUTPUT_JSON} opgeslagen ({os.path.getsize(OUTPUT_JSON) / 1024:.1f} KB).")
+
+
+if __name__ == "__main__":
+    main()
