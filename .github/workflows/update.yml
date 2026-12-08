@@ -1,0 +1,65 @@
+name: Update Kruispunten & Deploy Pages
+
+on:
+  schedule:
+    # Elke zondag om 03:00 UTC (04:00/05:00 Belgische tijd)
+    - cron: '0 3 * * 0'
+  workflow_dispatch: # Handmatig starten via de Actions-tab
+  push:
+    branches: [ main ]
+    paths:
+      - 'index.html'
+      - 'build_dataset.py'
+      - 'viirs/**'
+      - '.github/workflows/update.yml'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Repository uitchecken
+        uses: actions/checkout@v4
+
+      - name: Python installeren
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Dependencies installeren
+        run: |
+          python -m pip install --upgrade pip
+          pip install osmium scipy numpy rasterio requests
+
+      - name: Dataset voor België genereren
+        run: python build_dataset.py
+
+      - name: Publicatiemap (_site) voorbereiden
+        run: |
+          mkdir -p _site
+          cp index.html _site/
+          cp belgium_intersections.json _site/
+
+      - name: GitHub Pages configureren
+        uses: actions/configure-pages@v5
+
+      - name: Artifact uploaden
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '_site'
+
+      - name: Deployen naar GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
