@@ -20,11 +20,13 @@ PBF_FILE = "belgium-latest.osm.pbf"
 VIIRS_DIR = "viirs"
 OUTPUT_JSON = "belgium_intersections.json"
 
+SPW_MAPSERVER_URL = "https://geoservices.wallonie.be/arcgis/rest/services/MOBILITE/RES_ROUTIER_REGIONAL_PMQ/MapServer"
+AWV_WFS_URL = "https://geoserver.gis.cloud.mow.vlaanderen.be/geoserver/mow/wfs"
+
 CLUSTER_RADIUS_M = 60.0
 SEARCH_RADIUS_M = 150.0
 EARTH_RADIUS_M = 6371000.0
 
-# Vaste bounding box voor de volledige kaartlagen van België
 BE_WEST, BE_SOUTH, BE_EAST, BE_NORTH = 2.4, 49.4, 6.5, 51.6
 OVERLAY_W, OVERLAY_H = 2400, 1800
 
@@ -48,6 +50,95 @@ def download_latest_pbf(url: str, dest: str):
     print("Nieuwste belgium-latest.osm.pbf gedownload.")
 
 
+def fetch_spw_wallonia_signals():
+    """Haalt officiële Waalse verkeerslichten (Carrefours tricolores) op via SPW ArcGIS REST."""
+    signals = []
+    try:
+        print("Officiële Waalse SPW-verkeerslichten ophalen...")
+        meta = requests.get(f"{SPW_MAPSERVER_URL}?f=json", timeout=30).json()
+        layers = meta.get("layers", [])
+
+        # Zoek de laag voor Croisements of Carrefours tricolores
+        target_ids = [
+            l["id"] for l in layers
+            if any(k in l.get("name", "").lower() for k in ("croisement", "tricolore", "carrefour"))
+        ]
+        if not target_ids:
+            print("Geen geschikte SPW-laag gevonden in MapServer.")
+            return signals
+
+        for layer_id in target_ids:
+            offset = 0
+            page_size = 1000
+            while True:
+                params = {
+                    "where": "1=1",
+                    "outFields": "*",
+                    "outSR": "4326",
+                    "f": "json",
+                    "resultOffset": offset,
+                    "resultRecordCount": page_size,
+                }
+                res = requests.get(f"{SPW_MAPSERVER_URL}/{layer_id}/query", params=params, timeout=45).json()
+                features = res.get("features", [])
+                if not features:
+                    break
+
+                for feat in features:
+                    attrs = feat.get("attributes", {})
+                    geom = feat.get("geometry", {})
+                    # Filter op 'tricolore' in de attributen (bijv. 'Carrefour tricolore')
+                    attr_text = " ".join(str(v).lower() for v in attrs.values() if v is not None)
+                    if "tricolore" in attr_text or "feu" in attr_text:
+                        x, y = geom.get("x"), geom.get("y")
+                        if x is not None and y is not None and BE_SOUTH <= y <= BE_NORTH and BE_WEST <= x <= BE_EAST:
+                            signals.append((float(y), float(x)))
+
+                if not res.get("exceededTransferLimit") and len(features) < page_size:
+                    break
+                offset += page_size
+
+        print(f"SPW Wallonië: {len(signals)} verkeerslichten opgehaald.")
+    except Exception as e:
+        print(f"Waarschuwing: SPW Wallonië ophalen mislukt ({e}).")
+    return signals
+
+
+def fetch_awv_flanders_signals():
+    """Haalt officiële Vlaamse verkeerslichten (mow:vri_public) op via AWV WFS."""
+    signals = []
+    try:
+        print("Officiële Vlaamse AWV-verkeerslichten (VRI) ophalen...")
+        params = {
+            "service": "WFS",
+            "version": "2.0.0",
+            "request": "GetFeature",
+            "typeNames": "mow:vri_public",
+            "outputFormat": "application/json",
+            "srsName": "EPSG:4326",
+        }
+        res = requests.get(AWV_WFS_URL, params=params, timeout=60).json()
+        for feat in res.get("features", []):
+            geom = feat.get("geometry") or {}
+            coords = geom.get("coordinates")
+            gtype = geom.get("type")
+            if not coords:
+                continue
+            if gtype == "Point":
+                lon, lat = coords[0], coords[1]
+                if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
+                    signals.append((float(lat), float(lon)))
+            elif gtype == "MultiPoint" and len(coords) > 0:
+                lon, lat = coords[0][0], coords[0][1]
+                if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
+                    signals.append((float(lat), float(lon)))
+
+        print(f"AWV Vlaanderen: {len(signals)} verkeerslichten opgehaald.")
+    except Exception as e:
+        print(f"Waarschuwing: AWV Vlaanderen ophalen mislukt ({e}).")
+    return signals
+
+
 class BelgiumExtractor(osmium.SimpleHandler):
     def __init__(self):
         super().__init__()
@@ -59,7 +150,8 @@ class BelgiumExtractor(osmium.SimpleHandler):
         if not n.location.valid():
             return
         hw = n.tags.get("highway")
-        if hw == "traffic_signals":
+        cr = n.tags.get("crossing")
+        if hw == "traffic_signals" or cr == "traffic_signals":
             self.signals.append((n.location.lat, n.location.lon))
         elif hw == "street_lamp":
             self.lamps.append((n.location.lat, n.location.lon))
@@ -114,7 +206,6 @@ def cluster_signals(signals, radius_m):
 
 
 def save_points_overlay(coords, filename, rgba_color, thicken=False):
-    """Rendert een volledige puntverzameling (lampen of gebouwen) naar een transparante PNG."""
     img = np.zeros((OVERLAY_H, OVERLAY_W, 4), dtype=np.uint8)
     if coords:
         arr = np.array(coords)
@@ -135,7 +226,6 @@ def save_points_overlay(coords, filename, rgba_color, thicken=False):
 
 
 def save_viirs_overlay(viirs_file, filename):
-    """Converteert het VIIRS GeoTIFF naar een transparante kleuren-overlay voor Leaflet."""
     with rasterio.open(viirs_file) as src:
         band = src.read(1).astype(np.float32)
         b = src.bounds
@@ -143,16 +233,13 @@ def save_viirs_overlay(viirs_file, filename):
 
     band = np.nan_to_num(band, nan=0.0)
     band = np.clip(band, 0.0, 100.0)
-    norm = np.log1p(band) / np.log1p(100.0)  # 0.0 tot 1.0 (logaritmisch voor detail in donkere zones)
+    norm = np.log1p(band) / np.log1p(100.0)
 
     h, w = band.shape
     rgba = np.zeros((h, w, 4), dtype=np.uint8)
-
-    # Kleurschaal: donkerblauw/paars (laag) -> oranje (midden) -> felgeel (hoog)
     rgba[..., 0] = np.clip(norm * 2.2 * 255, 0, 255).astype(np.uint8)
     rgba[..., 1] = np.clip((norm - 0.35) * 1.8 * 255, 0, 255).astype(np.uint8)
     rgba[..., 2] = np.clip((1.0 - norm * 1.5) * 180, 0, 255).astype(np.uint8)
-    # Transparantie: bijna 0 bij echt donker, zichtbaarder bij lichtvervuiling
     alpha = np.where(band < 0.3, 0, np.clip(40 + norm * 200, 0, 230))
     rgba[..., 3] = alpha.astype(np.uint8)
 
@@ -174,14 +261,19 @@ def main():
     print("OSM-bestand inlezen (verkeerslichten, straatlampen, gebouwen)...")
     handler = BelgiumExtractor()
     handler.apply_file(PBF_FILE, locations=True)
-    print(f"Gevonden: {len(handler.signals)} verkeerslichten, {len(handler.lamps)} lampen, {len(handler.buildings)} gebouwen.")
+    print(f"OSM: {len(handler.signals)} verkeerslichten, {len(handler.lamps)} lampen, {len(handler.buildings)} gebouwen.")
 
-    # Genereer de volledige kaartlagen voor lampen en gebouwen
+    # Voeg officiële overheidsdatabanken (Wallonië SPW + Vlaanderen AWV) toe
+    spw_signals = fetch_spw_wallonia_signals()
+    awv_signals = fetch_awv_flanders_signals()
+    all_signals = handler.signals + spw_signals + awv_signals
+    print(f"Totaal ruwe verkeerslicht-punten (OSM + SPW + AWV): {len(all_signals)}")
+
     save_points_overlay(handler.lamps, "lamps_overlay.png", [255, 230, 0, 220], thicken=True)
     save_points_overlay(handler.buildings, "buildings_overlay.png", [56, 189, 248, 170], thicken=False)
 
     print("Kruispunten clusteren...")
-    clusters = cluster_signals(handler.signals, CLUSTER_RADIUS_M)
+    clusters = cluster_signals(all_signals, CLUSTER_RADIUS_M)
     print(f"Unieke kruispunten: {len(clusters)}")
 
     cluster_xyz = latlon_to_xyz([(c["lat"], c["lon"]) for c in clusters])
