@@ -1,8 +1,11 @@
 import json
+import math
 import os
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import mapbox_vector_tile
 import requests
 import urllib3.util.connection
 
@@ -15,107 +18,103 @@ MAPILLARY_TOKEN = (
 )
 
 OUTPUT_FILE = "mapillary_cache.json"
-API_URL = "https://graph.mapillary.com/map_features"
-OBJ_VALUES = ",".join([
-    "object--traffic-light--general-upright",
-    "object--traffic-light--general-horizontal",
-    "object--traffic-light--general-single",
-    "object--traffic-light--other",
-])
+ZOOM = 14
+TILE_URL = "https://tiles.mapillary.com/maps/vtp/mly_map_feature_point/2/{z}/{x}/{y}"
 
-# Rustig tempo om HTTP 429 (rate-limit) te voorkomen
-DELAY_BETWEEN_BOXES_S = 0.35
-MAX_RETRIES = 6
+# Bounding box België
+BE_WEST, BE_SOUTH, BE_EAST, BE_NORTH = 2.50, 49.45, 6.45, 51.55
 
 
-def build_belgium_grid(step=0.09):
-    """Deelt België op in vakjes van 0.09° x 0.09° (< 0.01 sq deg limiet van Mapillary)."""
-    bboxes = []
-    lat = 49.45
-    while lat < 51.55:
-        lon = 2.50
-        while lon < 6.45:
-            bboxes.append((lon, lat, min(lon + step, 6.45), min(lat + step, 51.55)))
-            lon += step
-        lat += step
-    return bboxes
+def deg2num(lat_deg, lon_deg, zoom):
+    lat_rad = math.radians(lat_deg)
+    n = 2.0 ** zoom
+    xtile = int((lon_deg + 180.0) / 360.0 * n)
+    ytile = int((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n)
+    return xtile, ytile
 
 
-def fetch_url_with_retry(session, url, params=None):
-    for attempt in range(MAX_RETRIES):
+def tile_pixel_to_latlon(x, y, px, py, extent, zoom):
+    """Zet tile-coördinaten (mapbox_vector_tile standaard: y=0 onderaan) om naar WGS84."""
+    n = 2.0 ** zoom
+    tx = x + (px / extent)
+    ty = y + (1.0 - (py / extent))
+    lon = tx / n * 360.0 - 180.0
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * ty / n))))
+    return lat, lon
+
+
+def fetch_tile(session, x, y):
+    url = TILE_URL.format(z=ZOOM, x=x, y=y)
+    params = {"access_token": MAPILLARY_TOKEN}
+
+    for attempt in range(3):
         try:
-            r = session.get(url, params=params, timeout=30)
+            r = session.get(url, params=params, timeout=15)
+            if r.status_code == 204 or not r.content:
+                return [], True
             if r.status_code == 200:
-                return r.json(), True
-            if r.status_code == 429:
-                wait = 5 * (attempt + 1)
-                print(f"  Rate-limit (429), wacht {wait}s...")
-                time.sleep(wait)
-            elif r.status_code >= 500:
-                wait = 3 * (attempt + 1)
-                print(f"  Serverfout ({r.status_code}), wacht {wait}s...")
-                time.sleep(wait)
+                decoded = mapbox_vector_tile.decode(r.content)
+                layer = decoded.get("point")
+                if not layer:
+                    return [], True
+
+                extent = layer.get("extent", 4096)
+                pts = []
+                for feat in layer.get("features", []):
+                    val = (feat.get("properties") or {}).get("value", "")
+                    if not val.startswith("object--traffic-light"):
+                        continue
+                    geom = feat.get("geometry") or {}
+                    coords = geom.get("coordinates")
+                    if geom.get("type") == "Point" and coords:
+                        lat, lon = tile_pixel_to_latlon(x, y, coords[0], coords[1], extent, ZOOM)
+                        if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
+                            pts.append([round(lat, 6), round(lon, 6)])
+                return pts, True
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(1.5 * (attempt + 1))
             else:
-                print(f"  HTTP {r.status_code}: {r.text[:160]}")
-                return None, False
-        except Exception as e:
-            wait = 3 * (attempt + 1)
-            print(f"  Netwerkfout ({e}), wacht {wait}s...")
-            time.sleep(wait)
-    return None, False
+                return [], False
+        except Exception:
+            time.sleep(1.0 * (attempt + 1))
+    return [], False
 
 
 def main():
     if not MAPILLARY_TOKEN:
         raise SystemExit("Geen MAPILLARY_TOKEN gevonden.")
 
-    bboxes = build_belgium_grid(step=0.09)
+    x_min, y_min = deg2num(BE_NORTH, BE_WEST, ZOOM)
+    x_max, y_max = deg2num(BE_SOUTH, BE_EAST, ZOOM)
+
+    tiles = [(x, y) for x in range(x_min, x_max + 1) for y in range(y_min, y_max + 1)]
+    print(f"Start Mapillary Vector Tile sync (z={ZOOM}): {len(tiles)} tiles...")
+
     session = requests.Session()
-    session.headers.update({"Authorization": f"OAuth {MAPILLARY_TOKEN}"})
+    adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
+    session.mount("https://", adapter)
 
     all_points = []
-    ok_boxes = 0
-    failed_boxes = 0
+    ok_tiles = 0
+    failed_tiles = 0
 
-    print(f"Start trage, volledige Mapillary-sync: {len(bboxes)} vakjes...")
-
-    for idx, box in enumerate(bboxes, start=1):
-        params = {
-            "fields": "geometry",
-            "bbox": f"{box[0]:.4f},{box[1]:.4f},{box[2]:.4f},{box[3]:.4f}",
-            "object_values": OBJ_VALUES,
-            "limit": 2000,
-        }
-
-        data, ok = fetch_url_with_retry(session, API_URL, params=params)
-        if not ok or not data:
-            failed_boxes += 1
-            continue
-
-        ok_boxes += 1
-        while data:
-            for item in data.get("data", []):
-                coords = (item.get("geometry") or {}).get("coordinates")
-                if coords and len(coords) >= 2:
-                    all_points.append([round(float(coords[1]), 6), round(float(coords[0]), 6)])
-
-            # Volg paginering als een stedelijk vakje > 2000 detecties bevat
-            next_url = (data.get("paging") or {}).get("next")
-            if next_url:
-                time.sleep(DELAY_BETWEEN_BOXES_S)
-                data, _ = fetch_url_with_retry(session, next_url)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        futures = [pool.submit(fetch_tile, session, x, y) for x, y in tiles]
+        for idx, fut in enumerate(as_completed(futures), start=1):
+            pts, ok = fut.result()
+            all_points.extend(pts)
+            if ok:
+                ok_tiles += 1
             else:
-                break
+                failed_tiles += 1
 
-        if idx % 50 == 0 or idx == len(bboxes):
-            print(f"Voortgang: {idx}/{len(bboxes)} vakjes | {len(all_points)} detecties | {failed_boxes} mislukt")
-
-        time.sleep(DELAY_BETWEEN_BOXES_S)
+            if idx % 2000 == 0 or idx == len(tiles):
+                print(f"Voortgang: {idx}/{len(tiles)} tiles | {len(all_points)} detecties | {failed_tiles} mislukt")
 
     output = {
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "boxes_ok": ok_boxes,
-        "boxes_failed": failed_boxes,
+        "tiles_ok": ok_tiles,
+        "tiles_failed": failed_tiles,
         "count": len(all_points),
         "points": all_points,
     }
