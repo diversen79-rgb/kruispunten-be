@@ -1,0 +1,37 @@
+name: Update Mapillary Cache (Zondagnacht)
+
+on:
+  schedule:
+    - cron: '0 2 * * 0' # Elke zondag om 02:00 UTC (03:00 CET)
+  workflow_dispatch:    # Ook handmatig te starten
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-mapillary:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repository ophalen
+        uses: actions/checkout@v4
+
+      - name: Python instellen
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Afhankelijkheden installeren
+        run: pip install requests
+
+      - name: Mapillary traag en volledig ophalen
+        env:
+          MAPILLARY_TOKEN: ${{ secrets.MAPILLARY_TOKEN }}
+        run: python fetch_mapillary.py
+
+      - name: Cache opslaan in repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add mapillary_cache.json
+          git diff --staged --quiet || git commit -m "Update Mapillary cache (wekelijkse sync)"
+          git push
