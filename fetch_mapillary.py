@@ -9,10 +9,10 @@ import urllib3.util.connection
 # Forceer IPv4 op GitHub-runners
 urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
 
-MAPILLARY_TOKEN = os.environ.get(
-    "MAPILLARY_TOKEN",
-    "MLY|29133383529694952|6c18522b1a1d443a9624c23e54a866e4",
-).strip()
+MAPILLARY_TOKEN = (
+    os.environ.get("MAPILLARY_TOKEN", "").strip()
+    or "MLY|29133383529694952|6c18522b1a1d443a9624c23e54a866e4"
+)
 
 OUTPUT_FILE = "mapillary_cache.json"
 API_URL = "https://graph.mapillary.com/map_features"
