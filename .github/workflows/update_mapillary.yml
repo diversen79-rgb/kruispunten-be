@@ -21,7 +21,7 @@ jobs:
           python-version: '3.11'
 
       - name: Afhankelijkheden installeren
-        run: pip install requests
+        run: pip install requests mapbox-vector-tile
 
       - name: Mapillary traag en volledig ophalen
         env:
