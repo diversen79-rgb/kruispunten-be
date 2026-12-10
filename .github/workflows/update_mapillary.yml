@@ -26,7 +26,7 @@ jobs:
       - name: Mapillary traag en volledig ophalen
         env:
           MAPILLARY_TOKEN: ${{ secrets.MAPILLARY_TOKEN }}
-        run: python fetch_mapillary.py
+        run: python -u fetch_mapillary.py
 
       - name: Cache opslaan in repository
         run: |
