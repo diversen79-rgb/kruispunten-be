@@ -35,13 +35,16 @@
 
     .dark-tiles { filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%); }
 
-    .popup-content { color: #111; font-size: 13px; line-height: 1.45; min-width: 210px; }
+    .popup-content { color: #111; font-size: 13px; line-height: 1.45; min-width: 215px; }
     .popup-content h4 { margin-bottom: 6px; font-size: 14px; }
+    .poi-note { background: #fef9c3; border-left: 3px solid #eab308; padding: 4px 6px; margin: 6px 0; font-size: 12px; border-radius: 3px; }
     .popup-links { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-    .popup-links a {
-      display: block; text-align: center; padding: 6px 8px; border-radius: 4px;
-      text-decoration: none; font-weight: 600; font-size: 12px; color: #fff;
+    .popup-links a, .popup-links button {
+      display: block; width: 100%; text-align: center; padding: 6px 8px; border-radius: 4px;
+      text-decoration: none; font-weight: 600; font-size: 12px; color: #fff; border: none; cursor: pointer;
     }
+    .link-poi { background: #ca8a04; }
+    .link-poi-del { background: #dc2626; }
     .link-sv { background: #ea580c; }
     .link-nav { background: #2563eb; }
     .link-lp { background: #4f46e5; }
@@ -84,6 +87,11 @@
     <label for="chkMapillary">📸 Mapillary</label>
   </div>
 
+  <div class="filter-group inactive" id="grpOnlyPois">
+    <input type="checkbox" id="chkOnlyPois" title="Toon enkel gemarkeerde POIs" />
+    <label for="chkOnlyPois">⭐ Enkel POIs (<span id="poiCount">0</span>)</label>
+  </div>
+
   <div id="status">⏳ Dataset laden...</div>
 </div>
 
@@ -91,6 +99,7 @@
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
+  const POI_STORAGE_KEY = 'kruispunten_be_pois_v1';
   const map = L.map('map', { preferCanvas: true }).setView([50.50, 4.45], 8);
 
   const darkLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -105,10 +114,15 @@
 
   const markersLayer = L.layerGroup().addTo(map);
   const mapillaryLayer = L.layerGroup();
+  const poisLayer = L.layerGroup().addTo(map);
 
   const layerControl = L.control.layers(
     { "Donker (OSM)": darkLayer, "Satelliet": satLayer, "OSM Licht": osmLayer },
-    { "🚦 Kruispunten (OSM/SPW/AWV)": markersLayer, "📸 Mapillary Traffic Lights": mapillaryLayer },
+    {
+      "🚦 Kruispunten (OSM/SPW/AWV)": markersLayer,
+      "📸 Mapillary Traffic Lights": mapillaryLayer,
+      "⭐ Mijn POIs": poisLayer
+    },
     { collapsed: false }
   ).addTo(map);
 
@@ -116,6 +130,8 @@
   let filteredIntersections = [];
   let mapillaryIntersections = [];
   let filteredMapillary = [];
+  const pointsByKey = new Map();
+  let pois = loadPois();
   let datasetMeta = "";
   let hasViirs = false;
 
@@ -123,6 +139,8 @@
   const chkLamps = document.getElementById('chkLamps');
   const chkBuildings = document.getElementById('chkBuildings');
   const chkMapillary = document.getElementById('chkMapillary');
+  const chkOnlyPois = document.getElementById('chkOnlyPois');
+  const poiCountEl = document.getElementById('poiCount');
   const maxViirsSlider = document.getElementById('maxViirs');
   const maxLampsSlider = document.getElementById('maxLamps');
   const maxBuildingsSlider = document.getElementById('maxBuildings');
@@ -131,6 +149,70 @@
   const valBuildings = document.getElementById('valBuildings');
   const statusEl = document.getElementById('status');
   const btnExport = document.getElementById('btnExport');
+
+  function getKey(lat, lon) {
+    return `${lat},${lon}`;
+  }
+
+  function loadPois() {
+    try {
+      return JSON.parse(localStorage.getItem(POI_STORAGE_KEY) || '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  function savePois() {
+    localStorage.setItem(POI_STORAGE_KEY, JSON.stringify(pois));
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+  }
+
+  window.togglePoi = function(key) {
+    if (pois[key]) {
+      delete pois[key];
+    } else {
+      const inter = pointsByKey.get(key);
+      if (!inter) return;
+      const note = prompt("Optionele notitie voor deze POI (mag leeg blijven):", "");
+      if (note === null) return; // Geannuleerd
+      pois[key] = { ...inter, note: note.trim() };
+    }
+    savePois();
+    map.closePopup();
+    applyFilters();
+  };
+
+  function buildPopupHtml(inter, title, isMapillary) {
+    const key = getKey(inter.lat, inter.lon);
+    const poi = pois[key];
+    const svUrl = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${inter.lat},${inter.lon}`;
+    const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${inter.lat},${inter.lon}`;
+    const lpUrl = `https://www.lightpollutionmap.info/#zoom=13&lat=${inter.lat}&lon=${inter.lon}`;
+    const noteHtml = poi && poi.note ? `<div class="poi-note">📝 ${escapeHtml(poi.note)}</div>` : '';
+    const poiBtn = poi
+      ? `<button class="link-poi-del" onclick="togglePoi('${key}')">❌ Verwijder uit POIs</button>`
+      : `<button class="link-poi" onclick="togglePoi('${key}')">⭐ Markeer als POI</button>`;
+
+    return `
+      <div class="popup-content">
+        <h4>${poi ? '⭐ ' : ''}${title}</h4>
+        ${noteHtml}
+        <div>🌌 VIIRS licht: <b>${inter.v !== null && inter.v !== undefined ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
+        <div>🚦 ${isMapillary ? 'AI-detecties' : 'Verkeerslicht-nodes'}: <b>${inter.s ?? '-'}</b></div>
+        <div>💡 Lampen (150m): <b>${inter.l ?? '-'}</b></div>
+        <div>🏠 Gebouwen (150m): <b>${inter.b ?? '-'}</b></div>
+        <div class="popup-links">
+          ${poiBtn}
+          <a href="${svUrl}" target="_blank" class="link-sv">👁️ Open Street View</a>
+          <a href="${navUrl}" target="_blank" class="link-nav">🚗 Navigeer (Google Maps)</a>
+          <a href="${lpUrl}" target="_blank" class="link-lp">🌌 Check Lichtvervuiling</a>
+        </div>
+      </div>
+    `;
+  }
 
   async function loadDataset() {
     try {
@@ -143,6 +225,13 @@
       mapillaryIntersections = data.mapillary_intersections || [];
       hasViirs = Boolean(data.viirs_source);
       datasetMeta = `Data: ${data.generated_at}`;
+
+      pointsByKey.clear();
+      allIntersections.forEach(i => pointsByKey.set(getKey(i.lat, i.lon), { ...i, src: 'osm' }));
+      mapillaryIntersections.forEach(i => {
+        const k = getKey(i.lat, i.lon);
+        if (!pointsByKey.has(k)) pointsByKey.set(k, { ...i, src: 'mly' });
+      });
 
       if (data.viirs_bounds) {
         const viirsOverlay = L.imageOverlay(`viirs_overlay.png?t=${t}`, data.viirs_bounds, { opacity: 0.65 });
@@ -183,6 +272,7 @@
     document.getElementById('grpLamps').classList.toggle('inactive', !chkLamps.checked);
     document.getElementById('grpBuildings').classList.toggle('inactive', !chkBuildings.checked);
     document.getElementById('grpMapillary').classList.toggle('inactive', !chkMapillary.checked);
+    document.getElementById('grpOnlyPois').classList.toggle('inactive', !chkOnlyPois.checked);
 
     const maxV = parseFloat(maxViirsSlider.value);
     const maxL = parseInt(maxLampsSlider.value, 10);
@@ -192,97 +282,90 @@
     valLamps.textContent = maxL;
     valBuildings.textContent = maxB;
 
+    const poiList = Object.values(pois);
+    poiCountEl.textContent = poiList.length;
+
     // 1. Hoofdlaag (OSM + SPW + AWV)
     markersLayer.clearLayers();
-    filteredIntersections = allIntersections.filter(i => passesFilters(i, maxV, maxL, maxB));
+    filteredIntersections = [];
+    if (!chkOnlyPois.checked) {
+      filteredIntersections = allIntersections.filter(i => passesFilters(i, maxV, maxL, maxB));
+      for (const inter of filteredIntersections) {
+        if (pois[getKey(inter.lat, inter.lon)]) continue; // Wordt al op de POI-laag getekend
+        const isUltraDark = (inter.l === 0 && inter.b === 0 && (!hasViirs || (inter.v !== null && inter.v <= 3)));
+        const color = isUltraDark ? '#22c55e' : '#f59e0b';
 
-    for (const inter of filteredIntersections) {
-      const isUltraDark = (inter.l === 0 && inter.b === 0 && (!hasViirs || (inter.v !== null && inter.v <= 3)));
-      const color = isUltraDark ? '#22c55e' : '#f59e0b';
-
-      const marker = L.circleMarker([inter.lat, inter.lon], {
-        radius: 5, fillColor: color, color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
-      });
-
-      const svUrl = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${inter.lat},${inter.lon}`;
-      const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${inter.lat},${inter.lon}`;
-      const lpUrl = `https://www.lightpollutionmap.info/#zoom=13&lat=${inter.lat}&lon=${inter.lon}`;
-
-      marker.bindPopup(`
-        <div class="popup-content">
-          <h4>Kruispunt (${inter.lat}, ${inter.lon})</h4>
-          <div>🌌 VIIRS licht: <b>${inter.v !== null ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
-          <div>🚦 Verkeerslicht-nodes: <b>${inter.s}</b></div>
-          <div>💡 Lampen (150m): <b>${inter.l}</b></div>
-          <div>🏠 Gebouwen (150m): <b>${inter.b}</b></div>
-          <div class="popup-links">
-            <a href="${svUrl}" target="_blank" class="link-sv">👁️ Open Street View</a>
-            <a href="${navUrl}" target="_blank" class="link-nav">🚗 Navigeer (Google Maps)</a>
-            <a href="${lpUrl}" target="_blank" class="link-lp">🌌 Check Lichtvervuiling</a>
-          </div>
-        </div>
-      `);
-
-      marker.addTo(markersLayer);
+        L.circleMarker([inter.lat, inter.lon], {
+          radius: 5, fillColor: color, color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
+        })
+          .bindPopup(buildPopupHtml(inter, `Kruispunt (${inter.lat}, ${inter.lon})`, false))
+          .addTo(markersLayer);
+      }
     }
 
     // 2. Aparte Mapillary-laag
     mapillaryLayer.clearLayers();
     filteredMapillary = [];
-
-    if (chkMapillary.checked) {
+    if (chkMapillary.checked && !chkOnlyPois.checked) {
       if (!map.hasLayer(mapillaryLayer)) mapillaryLayer.addTo(map);
       filteredMapillary = mapillaryIntersections.filter(i => passesFilters(i, maxV, maxL, maxB));
-
       for (const inter of filteredMapillary) {
-        const marker = L.circleMarker([inter.lat, inter.lon], {
+        if (pois[getKey(inter.lat, inter.lon)]) continue;
+        L.circleMarker([inter.lat, inter.lon], {
           radius: 5, fillColor: '#d946ef', color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
-        });
-
-        const svUrl = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${inter.lat},${inter.lon}`;
-        const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${inter.lat},${inter.lon}`;
-        const lpUrl = `https://www.lightpollutionmap.info/#zoom=13&lat=${inter.lat}&lon=${inter.lon}`;
-
-        marker.bindPopup(`
-          <div class="popup-content">
-            <h4>📸 Mapillary Traffic Light</h4>
-            <div>🌌 VIIRS licht: <b>${inter.v !== null ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
-            <div>🚦 AI-detecties: <b>${inter.s}</b></div>
-            <div>💡 Lampen (150m): <b>${inter.l}</b></div>
-            <div>🏠 Gebouwen (150m): <b>${inter.b}</b></div>
-            <div class="popup-links">
-              <a href="${svUrl}" target="_blank" class="link-sv">👁️ Open Street View</a>
-              <a href="${navUrl}" target="_blank" class="link-nav">🚗 Navigeer (Google Maps)</a>
-              <a href="${lpUrl}" target="_blank" class="link-lp">🌌 Check Lichtvervuiling</a>
-            </div>
-          </div>
-        `);
-
-        marker.addTo(mapillaryLayer);
+        })
+          .bindPopup(buildPopupHtml(inter, '📸 Mapillary Traffic Light', true))
+          .addTo(mapillaryLayer);
       }
     } else if (map.hasLayer(mapillaryLayer)) {
       map.removeLayer(mapillaryLayer);
     }
 
-    const totalVisible = filteredIntersections.length + filteredMapillary.length;
+    // 3. Mijn POIs (altijd bovenaan zichtbaar)
+    poisLayer.clearLayers();
+    for (const poi of poiList) {
+      const isMly = poi.src === 'mly';
+      const title = isMly ? 'Mapillary POI' : `POI (${poi.lat}, ${poi.lon})`;
+      L.circleMarker([poi.lat, poi.lon], {
+        radius: 7, fillColor: '#ef4444', color: '#fde047', weight: 2.5, opacity: 1, fillOpacity: 0.95
+      })
+        .bindPopup(buildPopupHtml(poi, title, isMly))
+        .addTo(poisLayer);
+    }
+
+    const totalVisible = chkOnlyPois.checked
+      ? poiList.length
+      : (filteredIntersections.length + filteredMapillary.length);
     btnExport.disabled = totalVisible === 0;
-    const mlyText = chkMapillary.checked ? ` + ${filteredMapillary.length} Mapillary` : '';
-    statusEl.textContent = `✅ ${filteredIntersections.length}/${allIntersections.length}${mlyText} | ${datasetMeta}`;
+
+    if (chkOnlyPois.checked) {
+      statusEl.textContent = `⭐ ${poiList.length} POIs | ${datasetMeta}`;
+    } else {
+      const mlyText = chkMapillary.checked ? ` + ${filteredMapillary.length} Mapillary` : '';
+      statusEl.textContent = `✅ ${filteredIntersections.length}/${allIntersections.length}${mlyText} | ⭐ ${poiList.length} | ${datasetMeta}`;
+    }
   }
 
   btnExport.addEventListener('click', () => {
     let kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Verlaten Kruispunten BE</name>\n`;
-    filteredIntersections.forEach((i, idx) => {
-      kml += `  <Placemark><name>KP ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
-    });
-    filteredMapillary.forEach((i, idx) => {
-      kml += `  <Placemark><name>MLY ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
-    });
+    if (chkOnlyPois.checked) {
+      Object.values(pois).forEach((p, idx) => {
+        const label = p.note ? `POI ${idx + 1}: ${escapeHtml(p.note)}` : `POI ${idx + 1} (V:${p.v ?? '-'}, L:${p.l ?? '-'}, G:${p.b ?? '-'})`;
+        kml += `  <Placemark><name>${label}</name><Point><coordinates>${p.lon},${p.lat},0</coordinates></Point></Placemark>\n`;
+      });
+    } else {
+      filteredIntersections.forEach((i, idx) => {
+        kml += `  <Placemark><name>KP ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
+      });
+      filteredMapillary.forEach((i, idx) => {
+        kml += `  <Placemark><name>MLY ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
+      });
+    }
     kml += `</Document></kml>`;
     const blob = new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'verlaten-kruispunten-be.kml';
+    a.download = chkOnlyPois.checked ? 'mijn-pois-be.kml' : 'verlaten-kruispunten-be.kml';
     a.click();
   });
 
@@ -293,7 +376,7 @@
     });
   });
 
-  [chkViirs, chkLamps, chkBuildings, chkMapillary].forEach(el => el.addEventListener('change', applyFilters));
+  [chkViirs, chkLamps, chkBuildings, chkMapillary, chkOnlyPois].forEach(el => el.addEventListener('change', applyFilters));
   [maxViirsSlider, maxLampsSlider, maxBuildingsSlider].forEach(el => el.addEventListener('input', () => {
     if (el === maxViirsSlider && !chkViirs.disabled) chkViirs.checked = true;
     if (el === maxLampsSlider) chkLamps.checked = true;
