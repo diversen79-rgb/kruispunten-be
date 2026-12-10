@@ -16,7 +16,6 @@ sys.stdout.reconfigure(line_buffering=True)
 # Forceer IPv4 op GitHub-runners
 urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
 
-
 MAPILLARY_TOKEN = (
     os.environ.get("MAPILLARY_TOKEN", "").strip()
     or "MLY|29133383529694952|6c18522b1a1d443a9624c23e54a866e4"
@@ -28,6 +27,8 @@ TILE_URL = "https://tiles.mapillary.com/maps/vtp/mly_map_feature_point/2/{z}/{x}
 
 # Bounding box België
 BE_WEST, BE_SOUTH, BE_EAST, BE_NORTH = 2.50, 49.45, 6.45, 51.55
+
+logged_error = False
 
 
 def deg2num(lat_deg, lon_deg, zoom):
@@ -49,11 +50,13 @@ def tile_pixel_to_latlon(x, y, px, py, extent, zoom):
 
 
 def fetch_tile(session, x, y):
+    global logged_error
     url = TILE_URL.format(z=ZOOM, x=x, y=y)
     params = {"access_token": MAPILLARY_TOKEN}
 
-    for attempt in range(3):
+    for attempt in range(5):
         try:
+            time.sleep(0.05)  # Korte pauze om rate limits te voorkomen
             r = session.get(url, params=params, timeout=15)
             if r.status_code == 204 or not r.content:
                 return [], True
@@ -76,12 +79,21 @@ def fetch_tile(session, x, y):
                         if BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
                             pts.append([round(lat, 6), round(lon, 6)])
                 return pts, True
-            if r.status_code in (429, 500, 502, 503, 504):
-                time.sleep(1.5 * (attempt + 1))
+            if r.status_code == 429:
+                retry_after = int(r.headers.get("Retry-After", 15 * (attempt + 1)))
+                if not logged_error:
+                    print(f"Rate limit (429) geraakt, wacht {retry_after}s...")
+                    logged_error = True
+                time.sleep(retry_after)
+            elif r.status_code in (500, 502, 503, 504):
+                time.sleep(3 * (attempt + 1))
             else:
+                if not logged_error:
+                    print(f"Onverwachte HTTP-status {r.status_code}: {r.text[:200]}")
+                    logged_error = True
                 return [], False
         except Exception:
-            time.sleep(1.0 * (attempt + 1))
+            time.sleep(2 * (attempt + 1))
     return [], False
 
 
@@ -96,14 +108,14 @@ def main():
     print(f"Start Mapillary Vector Tile sync (z={ZOOM}): {len(tiles)} tiles...")
 
     session = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
+    adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
     session.mount("https://", adapter)
 
     all_points = []
     ok_tiles = 0
     failed_tiles = 0
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(fetch_tile, session, x, y) for x, y in tiles]
         for idx, fut in enumerate(as_completed(futures), start=1):
             pts, ok = fut.result()
@@ -113,7 +125,7 @@ def main():
             else:
                 failed_tiles += 1
 
-            if idx % 2000 == 0 or idx == len(tiles):
+            if idx % 1000 == 0 or idx == len(tiles):
                 print(f"Voortgang: {idx}/{len(tiles)} tiles | {len(all_points)} detecties | {failed_tiles} mislukt")
 
     output = {
