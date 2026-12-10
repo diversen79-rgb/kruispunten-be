@@ -2,6 +2,7 @@ import json
 import math
 import os
 import socket
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -9,8 +10,12 @@ import mapbox_vector_tile
 import requests
 import urllib3.util.connection
 
+# Zorg dat elke print() direct zichtbaar is in GitHub Actions
+sys.stdout.reconfigure(line_buffering=True)
+
 # Forceer IPv4 op GitHub-runners
 urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
+
 
 MAPILLARY_TOKEN = (
     os.environ.get("MAPILLARY_TOKEN", "").strip()
