@@ -36,9 +36,13 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          cp mapillary_cache.json /tmp/mapillary_cache.json
+          git fetch origin main
+          git reset --hard origin/main
+          mv /tmp/mapillary_cache.json mapillary_cache.json
           git add mapillary_cache.json
           if ! git diff --staged --quiet; then
             git commit -m "Update Mapillary cache (wekelijkse sync)"
-            git pull --rebase origin main
             git push
           fi
+
