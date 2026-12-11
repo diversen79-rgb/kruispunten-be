@@ -2,11 +2,15 @@ name: Update Mapillary Cache (Zondagnacht)
 
 on:
   schedule:
-    - cron: '0 2 * * 0' # Elke zondag om 02:00 UTC (03:00 CET)
-  workflow_dispatch:    # Ook handmatig te starten
+    - cron: '0 2-6 * * 0' # Zondag om 02:00, 03:00, 04:00, 05:00 en 06:00 UTC
+  workflow_dispatch:      # Ook handmatig te starten
 
 permissions:
   contents: write
+
+concurrency:
+  group: mapillary-cache-sync
+  cancel-in-progress: false
 
 jobs:
   fetch-mapillary:
@@ -33,5 +37,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add mapillary_cache.json
-          git diff --staged --quiet || git commit -m "Update Mapillary cache (wekelijkse sync)"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "Update Mapillary cache (wekelijkse sync)"
+            git pull --rebase origin main
+            git push
+          fi
