@@ -264,7 +264,7 @@
   async function loadDataset() {
     try {
       const t = Date.now();
-      const res = await fetch(`belgium_intersections.json?t=${t}`);
+      const res = await fetch(`belgium_intersections.json?v=${Date.now()}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
 
