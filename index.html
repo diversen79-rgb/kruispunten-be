@@ -19,6 +19,7 @@
       border-radius: 6px; font-weight: 600; font-size: 13px; cursor: pointer;
     }
     .btn-sec { background: #333; color: #ddd; }
+    .btn-sync { background: #0f766e; color: #fff; }
     .btn:disabled { background: #444; cursor: not-allowed; }
 
     .filter-group {
@@ -35,21 +36,52 @@
 
     .dark-tiles { filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%); }
 
-    .popup-content { color: #111; font-size: 13px; line-height: 1.45; min-width: 215px; }
+    .popup-content { color: #111; font-size: 13px; line-height: 1.45; min-width: 225px; }
     .popup-content h4 { margin-bottom: 6px; font-size: 14px; }
-    .poi-note { background: #fef9c3; border-left: 3px solid #eab308; padding: 4px 6px; margin: 6px 0; font-size: 12px; border-radius: 3px; }
+    .poi-rating { color: #b45309; font-weight: 700; font-size: 14px; margin: 4px 0; letter-spacing: 1px; }
+    .poi-address { color: #374151; font-size: 12px; margin-bottom: 4px; }
+    .poi-note { background: #fef9c3; border-left: 3px solid #eab308; padding: 5px 7px; margin: 6px 0; font-size: 12px; border-radius: 3px; white-space: pre-wrap; }
     .popup-links { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
     .popup-links a, .popup-links button {
       display: block; width: 100%; text-align: center; padding: 6px 8px; border-radius: 4px;
       text-decoration: none; font-weight: 600; font-size: 12px; color: #fff; border: none; cursor: pointer;
     }
     .link-poi { background: #ca8a04; }
+    .link-poi-edit { background: #0284c7; }
     .link-poi-del { background: #dc2626; }
     .link-reject { background: #4b5563; }
     .link-restore { background: #16a34a; }
     .link-sv { background: #ea580c; }
     .link-nav { background: #2563eb; }
     .link-lp { background: #4f46e5; }
+
+    /* Modal voor POI quotering & opmerking */
+    #poiModalOverlay {
+      display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.7);
+      z-index: 2000; align-items: center; justify-content: center; padding: 16px;
+    }
+    #poiModalOverlay.open { display: flex; }
+    #poiModal {
+      background: #1e1e1e; color: #eee; border: 1px solid #333; border-radius: 10px;
+      width: 100%; max-width: 400px; padding: 18px; box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+    }
+    #poiModal h3 { font-size: 16px; margin-bottom: 12px; }
+    .modal-label { display: block; font-size: 12px; color: #bbb; margin-bottom: 6px; font-weight: 600; }
+    .star-picker { display: flex; align-items: center; gap: 6px; margin-bottom: 14px; }
+    .star-btn {
+      background: #2a2a2a; border: 1px solid #444; color: #666; font-size: 22px;
+      width: 38px; height: 38px; border-radius: 6px; cursor: pointer; transition: 0.15s;
+    }
+    .star-btn.active { color: #facc15; border-color: #eab308; background: #3b3216; }
+    .star-clear {
+      background: transparent; border: none; color: #9ca3af; font-size: 12px;
+      cursor: pointer; margin-left: 6px; text-decoration: underline;
+    }
+    #poiNoteInput {
+      width: 100%; min-height: 90px; background: #121212; color: #eee; border: 1px solid #444;
+      border-radius: 6px; padding: 8px 10px; font-size: 13px; resize: vertical; margin-bottom: 14px;
+    }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
     @media (max-width: 640px) {
       .filter-group { flex: 1 1 46%; justify-content: space-between; }
@@ -62,6 +94,7 @@
 <div id="controls">
   <button id="btnLocate" class="btn">📍 Locatie</button>
   <button id="btnExport" class="btn btn-sec" disabled>⬇️ KML</button>
+  <button id="btnSync" class="btn btn-sync" title="Vernieuw POIs uit Google Sheets">☁️ Sync</button>
 
   <div class="filter-group inactive" id="grpViirs">
     <input type="checkbox" id="chkViirs" title="Filter op VIIRS aan/uit" />
@@ -104,10 +137,37 @@
 
 <div id="map"></div>
 
+<!-- Modal voor quotering en opmerking -->
+<div id="poiModalOverlay">
+  <div id="poiModal">
+    <h3 id="poiModalTitle">⭐ POI opslaan</h3>
+    <label class="modal-label">Quotering (1–5 sterren)</label>
+    <div class="star-picker" id="starPicker">
+      <button type="button" class="star-btn" data-val="1">★</button>
+      <button type="button" class="star-btn" data-val="2">★</button>
+      <button type="button" class="star-btn" data-val="3">★</button>
+      <button type="button" class="star-btn" data-val="4">★</button>
+      <button type="button" class="star-btn" data-val="5">★</button>
+      <button type="button" class="star-clear" id="btnClearRating">Geen</button>
+    </div>
+    <label class="modal-label" for="poiNoteInput">Opmerking</label>
+    <textarea id="poiNoteInput" placeholder="Bijv. goed zicht op zuiden, parkeerplek naast de weg, weinig verkeer..."></textarea>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-sec" id="btnModalCancel">Annuleren</button>
+      <button type="button" class="btn" id="btnModalSave">💾 Opslaan</button>
+    </div>
+  </div>
+</div>
+
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
+  // === VUL HIER JOUW GOOGLE APPS SCRIPT WEB-APP URL IN ===
+  const SHEET_API_URL = "https://script.google.com/macros/s/AKfycbyLMHGfqyoo74CpLwwqhrUbhNA5Zqd90s9QSpdKae0A9JEtudWdcvzW240oQhVAYQmVzw/exec";
+
   const POI_STORAGE_KEY = 'kruispunten_be_pois_v1';
   const REJECTED_STORAGE_KEY = 'kruispunten_be_rejected_v1';
+  const PIN_STORAGE_KEY = 'kruispunten_be_sync_pin';
+
   const map = L.map('map', { preferCanvas: true }).setView([50.50, 4.45], 8);
 
   const darkLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -144,7 +204,12 @@
   let pois = loadJsonStorage(POI_STORAGE_KEY);
   let rejected = loadJsonStorage(REJECTED_STORAGE_KEY);
   let datasetMeta = "";
+  let syncStatusText = "";
   let hasViirs = false;
+
+  // Modal state
+  let activeModalKey = null;
+  let activeModalRating = 0;
 
   const chkViirs = document.getElementById('chkViirs');
   const chkLamps = document.getElementById('chkLamps');
@@ -162,6 +227,16 @@
   const valBuildings = document.getElementById('valBuildings');
   const statusEl = document.getElementById('status');
   const btnExport = document.getElementById('btnExport');
+  const btnSync = document.getElementById('btnSync');
+
+  const modalOverlay = document.getElementById('poiModalOverlay');
+  const modalTitle = document.getElementById('poiModalTitle');
+  const noteInput = document.getElementById('poiNoteInput');
+  const starBtns = document.querySelectorAll('.star-btn');
+
+  function isCloudConfigured() {
+    return SHEET_API_URL && SHEET_API_URL.startsWith("https://script.google.com/");
+  }
 
   function getKey(lat, lon) {
     return `${lat},${lon}`;
@@ -175,11 +250,8 @@
     }
   }
 
-  function savePois() {
+  function saveLocalCache() {
     localStorage.setItem(POI_STORAGE_KEY, JSON.stringify(pois));
-  }
-
-  function saveRejected() {
     localStorage.setItem(REJECTED_STORAGE_KEY, JSON.stringify(rejected));
   }
 
@@ -187,40 +259,170 @@
     return String(str).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
   }
 
-  window.togglePoi = function(key) {
-    if (pois[key]) {
-      delete pois[key];
-    } else {
-      const inter = pointsByKey.get(key) || rejected[key];
-      if (!inter) return;
-      const note = prompt("Optionele notitie voor deze POI (mag leeg blijven):", "");
-      if (note === null) return;
-      pois[key] = { ...inter, note: note.trim() };
-      if (rejected[key]) {
-        delete rejected[key];
-        saveRejected();
-      }
+  function formatStars(rating) {
+    const r = Number(rating) || 0;
+    if (r <= 0) return "";
+    return "★".repeat(r) + "☆".repeat(5 - r);
+  }
+
+  function getSyncPin() {
+    let pin = localStorage.getItem(PIN_STORAGE_KEY);
+    if (!pin) {
+      pin = prompt("Voer je Google Sheets SYNC_PIN in (wordt op dit toestel onthouden):");
+      if (!pin) return null;
+      localStorage.setItem(PIN_STORAGE_KEY, pin.trim());
     }
-    savePois();
-    map.closePopup();
-    applyFilters();
+    return pin.trim();
+  }
+
+  async function loadCloudState() {
+    if (!isCloudConfigured()) {
+      syncStatusText = "⚠️ Lokaal (geen Sheet-URL)";
+      applyFilters();
+      return;
+    }
+    try {
+      syncStatusText = "☁️ Laden...";
+      btnSync.disabled = true;
+      applyFilters();
+
+      const res = await fetch(`${SHEET_API_URL}?t=${Date.now()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.pois) pois = data.pois;
+      if (data.rejected) rejected = data.rejected;
+      saveLocalCache();
+      syncStatusText = "☁️ Gesynchroniseerd";
+    } catch (err) {
+      syncStatusText = `⚠️ Sync-fout (${err.message})`;
+    } finally {
+      btnSync.disabled = false;
+      applyFilters();
+    }
+  }
+
+  async function sendCloudAction(action, key, item = null) {
+    if (!isCloudConfigured()) return { ok: true };
+    const pin = getSyncPin();
+    if (!pin) return { ok: false, cancelled: true };
+
+    try {
+      syncStatusText = "☁️ Opslaan...";
+      applyFilters();
+
+      const res = await fetch(SHEET_API_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ pin, action, key, item })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        if (data.error === "Ongeldige pincode") {
+          localStorage.removeItem(PIN_STORAGE_KEY);
+          alert("Ongeldige SYNC_PIN. Probeer opnieuw met de juiste pincode.");
+        } else {
+          alert(`Fout bij opslaan in Google Sheets: ${data.error || 'onbekend'}`);
+        }
+        syncStatusText = "⚠️ Niet opgeslagen";
+        applyFilters();
+        return data;
+      }
+      syncStatusText = "☁️ Gesynchroniseerd";
+      return data;
+    } catch (err) {
+      syncStatusText = "⚠️ Offline (lokaal bewaard)";
+      applyFilters();
+      return { ok: false, error: err.message };
+    }
+  }
+
+  // Modal functies
+  function updateStarUI(val) {
+    activeModalRating = val;
+    starBtns.forEach(btn => {
+      const v = Number(btn.dataset.val);
+      btn.classList.toggle('active', v <= val);
+    });
+  }
+
+  window.openPoiModal = function(key) {
+    const existing = pois[key];
+    const inter = existing || pointsByKey.get(key) || rejected[key];
+    if (!inter) return;
+
+    activeModalKey = key;
+    modalTitle.textContent = existing ? "✏️ POI bewerken" : "⭐ Markeer als POI";
+    updateStarUI(existing && existing.rating ? Number(existing.rating) : 0);
+    noteInput.value = existing && existing.note ? existing.note : "";
+    modalOverlay.classList.add('open');
+    noteInput.focus();
   };
 
-  window.toggleReject = function(key) {
+  function closePoiModal() {
+    modalOverlay.classList.remove('open');
+    activeModalKey = null;
+  }
+
+  starBtns.forEach(btn => {
+    btn.addEventListener('click', () => updateStarUI(Number(btn.dataset.val)));
+  });
+  document.getElementById('btnClearRating').addEventListener('click', () => updateStarUI(0));
+  document.getElementById('btnModalCancel').addEventListener('click', closePoiModal);
+  modalOverlay.addEventListener('click', (e) => { if (e.target === modalOverlay) closePoiModal(); });
+
+  document.getElementById('btnModalSave').addEventListener('click', async () => {
+    if (!activeModalKey) return;
+    const key = activeModalKey;
+    const base = pois[key] || pointsByKey.get(key) || rejected[key];
+    if (!base) return;
+
+    const updatedPoi = {
+      ...base,
+      rating: activeModalRating,
+      note: noteInput.value.trim()
+    };
+
+    pois[key] = updatedPoi;
+    if (rejected[key]) delete rejected[key];
+    saveLocalCache();
+    closePoiModal();
+    map.closePopup();
+    applyFilters();
+
+    const res = await sendCloudAction("save_poi", key, updatedPoi);
+    if (res && res.ok && res.geo) {
+      pois[key] = { ...pois[key], ...res.geo };
+      saveLocalCache();
+      applyFilters();
+    }
+  });
+
+  window.deletePoi = async function(key) {
+    if (!pois[key]) return;
+    delete pois[key];
+    saveLocalCache();
+    map.closePopup();
+    applyFilters();
+    await sendCloudAction("delete_poi", key);
+  };
+
+  window.toggleReject = async function(key) {
     if (rejected[key]) {
       delete rejected[key];
+      saveLocalCache();
+      map.closePopup();
+      applyFilters();
+      await sendCloudAction("delete_rejected", key);
     } else {
       const inter = pointsByKey.get(key) || pois[key];
       if (!inter) return;
       rejected[key] = { ...inter };
-      if (pois[key]) {
-        delete pois[key];
-        savePois();
-      }
+      if (pois[key]) delete pois[key];
+      saveLocalCache();
+      map.closePopup();
+      applyFilters();
+      await sendCloudAction("add_rejected", key, rejected[key]);
     }
-    saveRejected();
-    map.closePopup();
-    applyFilters();
   };
 
   function buildPopupHtml(inter, title, isMapillary) {
@@ -230,11 +432,22 @@
     const svUrl = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${inter.lat},${inter.lon}`;
     const navUrl = `https://www.google.com/maps/dir/?api=1&destination=${inter.lat},${inter.lon}`;
     const lpUrl = `https://www.lightpollutionmap.info/#zoom=13&lat=${inter.lat}&lon=${inter.lon}`;
-    const noteHtml = poi && poi.note ? `<div class="poi-note">📝 ${escapeHtml(poi.note)}</div>` : '';
 
-    const poiBtn = poi
-      ? `<button class="link-poi-del" onclick="togglePoi('${key}')">❌ Verwijder uit POIs</button>`
-      : `<button class="link-poi" onclick="togglePoi('${key}')">⭐ Markeer als POI</button>`;
+    const ratingHtml = poi && poi.rating
+      ? `<div class="poi-rating">${formatStars(poi.rating)} (${poi.rating}/5)</div>`
+      : '';
+    const addrParts = [poi?.postcode, poi?.gemeente].filter(Boolean).join(' ');
+    const addrHtml = addrParts
+      ? `<div class="poi-address">📍 ${escapeHtml(addrParts)}${poi.straat ? ' — ' + escapeHtml(poi.straat) : ''}</div>`
+      : '';
+    const noteHtml = poi && poi.note
+      ? `<div class="poi-note">📝 ${escapeHtml(poi.note)}</div>`
+      : '';
+
+    const poiBtns = poi
+      ? `<button class="link-poi-edit" onclick="openPoiModal('${key}')">✏️ Bewerk score / opmerking</button>
+         <button class="link-poi-del" onclick="deletePoi('${key}')">❌ Verwijder uit POIs</button>`
+      : `<button class="link-poi" onclick="openPoiModal('${key}')">⭐ Markeer als POI</button>`;
 
     const rejectBtn = isRejected
       ? `<button class="link-restore" onclick="toggleReject('${key}')">↩️ Herstel kruispunt</button>`
@@ -245,13 +458,15 @@
     return `
       <div class="popup-content">
         <h4>${prefix}${title}</h4>
+        ${ratingHtml}
+        ${addrHtml}
         ${noteHtml}
         <div>🌌 VIIRS licht: <b>${inter.v !== null && inter.v !== undefined ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
         <div>🚦 ${isMapillary ? 'AI-detecties' : 'Verkeerslicht-nodes'}: <b>${inter.s ?? '-'}</b></div>
         <div>💡 Lampen (150m): <b>${inter.l ?? '-'}</b></div>
         <div>🏠 Gebouwen (150m): <b>${inter.b ?? '-'}</b></div>
         <div class="popup-links">
-          ${poiBtn}
+          ${poiBtns}
           ${rejectBtn}
           <a href="${svUrl}" target="_blank" class="link-sv">👁️ Open Street View</a>
           <a href="${navUrl}" target="_blank" class="link-nav">🚗 Navigeer (Google Maps)</a>
@@ -264,7 +479,7 @@
   async function loadDataset() {
     try {
       const t = Date.now();
-      const res = await fetch(`belgium_intersections.json?v=${Date.now()}`);
+      const res = await fetch(`belgium_intersections.json?t=${t}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
 
@@ -302,6 +517,7 @@
       }
 
       applyFilters();
+      await loadCloudState();
     } catch (err) {
       statusEl.textContent = `❌ Fout bij laden (${err.message})`;
     }
@@ -384,7 +600,7 @@
         .addTo(poisLayer);
     }
 
-    // 4. Afgekeurde kruispunten (enkel zichtbaar als vinkje aanstaat)
+    // 4. Afgekeurde kruispunten
     rejectedLayer.clearLayers();
     if (chkShowRejected.checked) {
       if (!map.hasLayer(rejectedLayer)) rejectedLayer.addTo(map);
@@ -406,11 +622,12 @@
       : (filteredIntersections.length + filteredMapillary.length);
     btnExport.disabled = totalVisible === 0;
 
+    const syncSuffix = syncStatusText ? ` | ${syncStatusText}` : '';
     if (chkOnlyPois.checked) {
-      statusEl.textContent = `⭐ ${poiList.length} POIs | ${datasetMeta}`;
+      statusEl.textContent = `⭐ ${poiList.length} POIs | ${datasetMeta}${syncSuffix}`;
     } else {
       const mlyText = chkMapillary.checked ? ` + ${filteredMapillary.length} Mapillary` : '';
-      statusEl.textContent = `✅ ${filteredIntersections.length}/${allIntersections.length}${mlyText} | ⭐ ${poiList.length} | 🚫 ${rejectedList.length} | ${datasetMeta}`;
+      statusEl.textContent = `✅ ${filteredIntersections.length}/${allIntersections.length}${mlyText} | ⭐ ${poiList.length} | 🚫 ${rejectedList.length} | ${datasetMeta}${syncSuffix}`;
     }
   }
 
@@ -418,7 +635,11 @@
     let kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Verlaten Kruispunten BE</name>\n`;
     if (chkOnlyPois.checked) {
       Object.values(pois).forEach((p, idx) => {
-        const label = p.note ? `POI ${idx + 1}: ${escapeHtml(p.note)}` : `POI ${idx + 1} (V:${p.v ?? '-'}, L:${p.l ?? '-'}, G:${p.b ?? '-'})`;
+        const score = p.rating ? `[${p.rating}★] ` : '';
+        const loc = p.postcode ? `${p.postcode} ${p.gemeente || ''} - ` : '';
+        const label = p.note
+          ? `${score}${loc}${escapeHtml(p.note)}`
+          : `${score}${loc}POI ${idx + 1} (V:${p.v ?? '-'}, L:${p.l ?? '-'}, G:${p.b ?? '-'})`;
         kml += `  <Placemark><name>${label}</name><Point><coordinates>${p.lon},${p.lat},0</coordinates></Point></Placemark>\n`;
       });
     } else {
@@ -436,6 +657,8 @@
     a.download = chkOnlyPois.checked ? 'mijn-pois-be.kml' : 'verlaten-kruispunten-be.kml';
     a.click();
   });
+
+  btnSync.addEventListener('click', loadCloudState);
 
   document.getElementById('btnLocate').addEventListener('click', () => {
     if (!navigator.geolocation) return;
