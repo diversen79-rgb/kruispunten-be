@@ -615,6 +615,38 @@
     return true;
   }
 
+  function getPoiVisualStyle(poi) {
+    const rating = Math.max(0, Math.min(5, Number(poi.rating) || 0));
+    const isRail = poi.src === 'rail';
+
+    // Schaal 0..5 -> radius 5..13 px en fillOpacity 0.42..1.0
+    const radius = 5 + rating * 1.6;
+    const fillOpacity = 0.42 + (rating / 5) * 0.58;
+    const weight = rating >= 4 ? 3 : (rating >= 2 ? 2 : 1.2);
+    const opacity = rating >= 2 ? 1 : 0.7;
+
+    if (isRail) {
+      return {
+        radius,
+        fillColor: '#06b6d4',
+        color: rating >= 3 ? '#ffffff' : '#67e8f9',
+        weight,
+        opacity,
+        fillOpacity
+      };
+    }
+
+    return {
+      radius,
+      fillColor: '#ef4444',
+      color: rating >= 3 ? '#fde047' : '#fca5a5',
+      weight,
+      opacity,
+      fillOpacity
+    };
+  }
+
+  
   function applyFilters() {
     document.getElementById('grpViirs').classList.toggle('inactive', !chkViirs.checked);
     document.getElementById('grpLamps').classList.toggle('inactive', !chkLamps.checked);
@@ -691,19 +723,21 @@
       map.removeLayer(railLayer);
     }
 
-    // 4. Mijn POIs (altijd bovenaan zichtbaar)
+        // 4. Mijn POIs: gesorteerd van laag naar hoog zodat hoge scores bovenaan liggen
     poisLayer.clearLayers();
-    for (const poi of poiList) {
+    const sortedPois = [...poiList].sort((a, b) => (Number(a.rating) || 0) - (Number(b.rating) || 0));
+    for (const poi of sortedPois) {
       const srcType = poi.src || 'osm';
+      const ratingText = poi.rating ? ` [${poi.rating}★]` : '';
       const title = srcType === 'mly'
-        ? 'Mapillary POI'
-        : (srcType === 'rail' ? `🚆 Overweg POI (${poi.lat}, ${poi.lon})` : `POI (${poi.lat}, ${poi.lon})`);
-      L.circleMarker([poi.lat, poi.lon], {
-        radius: 7, fillColor: '#ef4444', color: '#fde047', weight: 2.5, opacity: 1, fillOpacity: 0.95
-      })
+        ? `Mapillary POI${ratingText}`
+        : (srcType === 'rail' ? `🚆 Overweg POI${ratingText} (${poi.lat}, ${poi.lon})` : `POI${ratingText} (${poi.lat}, ${poi.lon})`);
+
+      L.circleMarker([poi.lat, poi.lon], getPoiVisualStyle(poi))
         .bindPopup(() => buildPopupHtml(poi, title, srcType))
         .addTo(poisLayer);
     }
+
 
     // 5. Afgekeurde punten
     rejectedLayer.clearLayers();
