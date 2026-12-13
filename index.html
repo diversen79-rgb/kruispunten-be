@@ -122,6 +122,11 @@
     <label for="chkMapillary">📸 Mapillary</label>
   </div>
 
+  <div class="filter-group inactive" id="grpRail">
+    <input type="checkbox" id="chkRail" title="Spooroverwegen met waarschuwingslichten aan/uit" />
+    <label for="chkRail">🚆 Overwegen</label>
+  </div>
+
   <div class="filter-group inactive" id="grpOnlyPois">
     <input type="checkbox" id="chkOnlyPois" title="Toon enkel gemarkeerde POIs" />
     <label for="chkOnlyPois">⭐ Enkel POIs (<span id="poiCount">0</span>)</label>
@@ -182,6 +187,7 @@
 
   const markersLayer = L.layerGroup().addTo(map);
   const mapillaryLayer = L.layerGroup();
+  const railLayer = L.layerGroup();
   const poisLayer = L.layerGroup().addTo(map);
   const rejectedLayer = L.layerGroup();
 
@@ -190,6 +196,7 @@
     {
       "🚦 Kruispunten (OSM/SPW/AWV)": markersLayer,
       "📸 Mapillary Traffic Lights": mapillaryLayer,
+      "🚆 Overwegen (Infrabel/OSM)": railLayer,
       "⭐ Mijn POIs": poisLayer,
       "🚫 Afgekeurd": rejectedLayer
     },
@@ -200,6 +207,8 @@
   let filteredIntersections = [];
   let mapillaryIntersections = [];
   let filteredMapillary = [];
+  let railCrossings = [];
+  let filteredRail = [];
   const pointsByKey = new Map();
   let pois = loadJsonStorage(POI_STORAGE_KEY);
   let rejected = loadJsonStorage(REJECTED_STORAGE_KEY);
@@ -216,6 +225,7 @@
   const chkLamps = document.getElementById('chkLamps');
   const chkBuildings = document.getElementById('chkBuildings');
   const chkMapillary = document.getElementById('chkMapillary');
+  const chkRail = document.getElementById('chkRail');
   const chkOnlyPois = document.getElementById('chkOnlyPois');
   const chkShowRejected = document.getElementById('chkShowRejected');
   const poiCountEl = document.getElementById('poiCount');
@@ -443,7 +453,7 @@
     }
   };
 
-  function buildPopupHtml(inter, title, isMapillary) {
+  function buildPopupHtml(inter, title, srcType) {
     const key = getKey(inter.lat, inter.lon);
     const poi = pois[key];
     const isRejected = Boolean(rejected[key]);
@@ -473,10 +483,13 @@
       : `<button class="link-poi" onclick="openPoiModal('${key}')">⭐ Markeer als POI</button>`;
 
     const rejectBtn = isRejected
-      ? `<button class="link-restore" onclick="toggleReject('${key}')">↩️ Herstel kruispunt</button>`
+      ? `<button class="link-restore" onclick="toggleReject('${key}')">↩️ Herstel punt</button>`
       : `<button class="link-reject" onclick="toggleReject('${key}')">🚫 Afkeuren</button>`;
 
     const prefix = isRejected ? '🚫 ' : (poi ? '⭐ ' : '');
+    const signalLabel = srcType === 'mly'
+      ? 'AI-detecties'
+      : (srcType === 'rail' ? 'Overweg-detecties (Infrabel/OSM)' : 'Verkeerslicht-nodes');
 
     return `
       <div class="popup-content">
@@ -486,7 +499,7 @@
         ${noteHtml}
         ${distHtml}
         <div>🌌 VIIRS licht: <b>${inter.v !== null && inter.v !== undefined ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
-        <div>🚦 ${isMapillary ? 'AI-detecties' : 'Verkeerslicht-nodes'}: <b>${inter.s ?? '-'}</b></div>
+        <div>${srcType === 'rail' ? '🚆' : '🚦'} ${signalLabel}: <b>${inter.s ?? '-'}</b></div>
         <div>💡 Lampen (150m): <b>${inter.l ?? '-'}</b></div>
         <div>🏠 Gebouwen (150m): <b>${inter.b ?? '-'}</b></div>
         <div class="popup-links">
@@ -509,6 +522,7 @@
 
       allIntersections = data.intersections || [];
       mapillaryIntersections = data.mapillary_intersections || [];
+      railCrossings = data.rail_crossings || [];
       hasViirs = Boolean(data.viirs_source);
       datasetMeta = `Data: ${data.generated_at}`;
 
@@ -517,6 +531,10 @@
       mapillaryIntersections.forEach(i => {
         const k = getKey(i.lat, i.lon);
         if (!pointsByKey.has(k)) pointsByKey.set(k, { ...i, src: 'mly' });
+      });
+      railCrossings.forEach(i => {
+        const k = getKey(i.lat, i.lon);
+        if (!pointsByKey.has(k)) pointsByKey.set(k, { ...i, src: 'rail' });
       });
 
       if (data.viirs_bounds) {
@@ -536,9 +554,8 @@
         valViirs.textContent = "n.v.t.";
       }
 
-      if (mapillaryIntersections.length === 0) {
-        chkMapillary.disabled = true;
-      }
+      if (mapillaryIntersections.length === 0) chkMapillary.disabled = true;
+      if (railCrossings.length === 0) chkRail.disabled = true;
 
       applyFilters();
       await loadCloudState();
@@ -560,6 +577,7 @@
     document.getElementById('grpLamps').classList.toggle('inactive', !chkLamps.checked);
     document.getElementById('grpBuildings').classList.toggle('inactive', !chkBuildings.checked);
     document.getElementById('grpMapillary').classList.toggle('inactive', !chkMapillary.checked);
+    document.getElementById('grpRail').classList.toggle('inactive', !chkRail.checked);
     document.getElementById('grpOnlyPois').classList.toggle('inactive', !chkOnlyPois.checked);
     document.getElementById('grpShowRejected').classList.toggle('inactive', !chkShowRejected.checked);
 
@@ -589,7 +607,7 @@
         L.circleMarker([inter.lat, inter.lon], {
           radius: 5, fillColor: color, color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
         })
-          .bindPopup(buildPopupHtml(inter, `Kruispunt (${inter.lat}, ${inter.lon})`, false))
+          .bindPopup(buildPopupHtml(inter, `Kruispunt (${inter.lat}, ${inter.lon})`, 'osm'))
           .addTo(markersLayer);
       }
     }
@@ -605,36 +623,58 @@
         L.circleMarker([inter.lat, inter.lon], {
           radius: 5, fillColor: '#d946ef', color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
         })
-          .bindPopup(buildPopupHtml(inter, '📸 Mapillary Traffic Light', true))
+          .bindPopup(buildPopupHtml(inter, '📸 Mapillary Traffic Light', 'mly'))
           .addTo(mapillaryLayer);
       }
     } else if (map.hasLayer(mapillaryLayer)) {
       map.removeLayer(mapillaryLayer);
     }
 
-    // 3. Mijn POIs (altijd bovenaan zichtbaar)
+    // 3. Aparte Spooroverwegen-laag (Infrabel + OSM)
+    railLayer.clearLayers();
+    filteredRail = [];
+    if (chkRail.checked && !chkOnlyPois.checked) {
+      if (!map.hasLayer(railLayer)) railLayer.addTo(map);
+      filteredRail = railCrossings.filter(i => passesFilters(i, maxV, maxL, maxB));
+      for (const inter of filteredRail) {
+        if (pois[getKey(inter.lat, inter.lon)]) continue;
+        L.circleMarker([inter.lat, inter.lon], {
+          radius: 5, fillColor: '#06b6d4', color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
+        })
+          .bindPopup(buildPopupHtml(inter, `🚆 Spooroverweg (${inter.lat}, ${inter.lon})`, 'rail'))
+          .addTo(railLayer);
+      }
+    } else if (map.hasLayer(railLayer)) {
+      map.removeLayer(railLayer);
+    }
+
+    // 4. Mijn POIs (altijd bovenaan zichtbaar)
     poisLayer.clearLayers();
     for (const poi of poiList) {
-      const isMly = poi.src === 'mly';
-      const title = isMly ? 'Mapillary POI' : `POI (${poi.lat}, ${poi.lon})`;
+      const srcType = poi.src || 'osm';
+      const title = srcType === 'mly'
+        ? 'Mapillary POI'
+        : (srcType === 'rail' ? `🚆 Overweg POI (${poi.lat}, ${poi.lon})` : `POI (${poi.lat}, ${poi.lon})`);
       L.circleMarker([poi.lat, poi.lon], {
         radius: 7, fillColor: '#ef4444', color: '#fde047', weight: 2.5, opacity: 1, fillOpacity: 0.95
       })
-        .bindPopup(buildPopupHtml(poi, title, isMly))
+        .bindPopup(buildPopupHtml(poi, title, srcType))
         .addTo(poisLayer);
     }
 
-    // 4. Afgekeurde kruispunten
+    // 5. Afgekeurde punten
     rejectedLayer.clearLayers();
     if (chkShowRejected.checked) {
       if (!map.hasLayer(rejectedLayer)) rejectedLayer.addTo(map);
       for (const rej of rejectedList) {
-        const isMly = rej.src === 'mly';
-        const title = isMly ? 'Afgekeurd (Mapillary)' : `Afgekeurd (${rej.lat}, ${rej.lon})`;
+        const srcType = rej.src || 'osm';
+        const title = srcType === 'mly'
+          ? 'Afgekeurd (Mapillary)'
+          : (srcType === 'rail' ? 'Afgekeurd (Overweg)' : `Afgekeurd (${rej.lat}, ${rej.lon})`);
         L.circleMarker([rej.lat, rej.lon], {
           radius: 4, fillColor: '#6b7280', color: '#d1d5db', weight: 1, opacity: 0.8, fillOpacity: 0.65
         })
-          .bindPopup(buildPopupHtml(rej, title, isMly))
+          .bindPopup(buildPopupHtml(rej, title, srcType))
           .addTo(rejectedLayer);
       }
     } else if (map.hasLayer(rejectedLayer)) {
@@ -643,7 +683,7 @@
 
     const totalVisible = chkOnlyPois.checked
       ? poiList.length
-      : (filteredIntersections.length + filteredMapillary.length);
+      : (filteredIntersections.length + filteredMapillary.length + filteredRail.length);
     btnExport.disabled = totalVisible === 0;
 
     const syncSuffix = syncStatusText ? ` | ${syncStatusText}` : '';
@@ -651,7 +691,8 @@
       statusEl.textContent = `⭐ ${poiList.length} POIs | ${datasetMeta}${syncSuffix}`;
     } else {
       const mlyText = chkMapillary.checked ? ` + ${filteredMapillary.length} Mapillary` : '';
-      statusEl.textContent = `✅ ${filteredIntersections.length}/${allIntersections.length}${mlyText} | ⭐ ${poiList.length} | 🚫 ${rejectedList.length} | ${datasetMeta}${syncSuffix}`;
+      const railText = chkRail.checked ? ` + ${filteredRail.length} Overwegen` : '';
+      statusEl.textContent = `✅ ${filteredIntersections.length}/${allIntersections.length}${mlyText}${railText} | ⭐ ${poiList.length} | 🚫 ${rejectedList.length} | ${datasetMeta}${syncSuffix}`;
     }
   }
 
@@ -673,6 +714,9 @@
       filteredMapillary.forEach((i, idx) => {
         kml += `  <Placemark><name>MLY ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
       });
+      filteredRail.forEach((i, idx) => {
+        kml += `  <Placemark><name>OW ${idx + 1} (V:${i.v ?? '-'}, L:${i.l}, G:${i.b})</name><Point><coordinates>${i.lon},${i.lat},0</coordinates></Point></Placemark>\n`;
+      });
     }
     kml += `</Document></kml>`;
     const blob = new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' });
@@ -689,19 +733,17 @@
     navigator.geolocation.getCurrentPosition(async pos => {
       userLocation = { lat: pos.coords.latitude, lon: pos.coords.longitude };
       map.setView([userLocation.lat, userLocation.lon], 11);
-      // Update lokale afstanden en popups
       Object.values(pois).forEach(p => {
         p.distance_km = haversineKm(userLocation.lat, userLocation.lon, p.lat, p.lon);
       });
       applyFilters();
-      // Werk de kolom "Huidige afstand" voor alle POIs bij in Google Sheets
       if (Object.keys(pois).length > 0) {
         await sendCloudAction("update_distances", null, null);
       }
     });
   });
 
-  [chkViirs, chkLamps, chkBuildings, chkMapillary, chkOnlyPois, chkShowRejected].forEach(el => el.addEventListener('change', applyFilters));
+  [chkViirs, chkLamps, chkBuildings, chkMapillary, chkRail, chkOnlyPois, chkShowRejected].forEach(el => el.addEventListener('change', applyFilters));
   [maxViirsSlider, maxLampsSlider, maxBuildingsSlider].forEach(el => el.addEventListener('input', () => {
     if (el === maxViirsSlider && !chkViirs.disabled) chkViirs.checked = true;
     if (el === maxLampsSlider) chkLamps.checked = true;
@@ -709,12 +751,11 @@
     applyFilters();
   }));
 
-    // Automatische sync met Google Sheets elke 5 minuten
+  // Automatische sync met Google Sheets elke 5 minuten
   const AUTO_SYNC_MS = 5 * 60 * 1000;
   let lastSyncAt = Date.now();
 
   async function autoSyncIfReady() {
-    // Sla over als het tabblad op de achtergrond staat, de modal open is of er al een sync loopt
     if (document.hidden || modalOverlay.classList.contains('open') || btnSync.disabled) return;
     lastSyncAt = Date.now();
     await loadCloudState();
@@ -722,13 +763,12 @@
 
   setInterval(autoSyncIfReady, AUTO_SYNC_MS);
 
-  // Sync ook direct wanneer je na >= 5 min terugkeert naar dit tabblad
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && Date.now() - lastSyncAt >= AUTO_SYNC_MS) {
       autoSyncIfReady();
     }
   });
-  
+
   loadDataset();
 </script>
 
