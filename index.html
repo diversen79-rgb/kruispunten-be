@@ -403,8 +403,10 @@
       ? haversineKm(userLocation.lat, userLocation.lon, base.lat, base.lon)
       : (base.distance_km ?? null);
 
+    // Zonder de grote GTFS-tabel 't' door te sturen naar Google Sheets
+    const { t: _omitTimetable, ...cleanBase } = base;
     const updatedPoi = {
-      ...base,
+      ...cleanBase,
       rating: activeModalRating,
       note: noteInput.value.trim(),
       distance_km: distKm
@@ -444,7 +446,8 @@
     } else {
       const inter = pointsByKey.get(key) || pois[key];
       if (!inter) return;
-      rejected[key] = { ...inter };
+      const { t: _omitTimetable, ...cleanInter } = inter;
+      rejected[key] = { ...cleanInter };
       if (pois[key]) delete pois[key];
       saveLocalCache();
       map.closePopup();
@@ -452,6 +455,38 @@
       await sendCloudAction("add_rejected", key, rejected[key]);
     }
   };
+
+  function formatTrainScheduleHtml(timetable) {
+    if (!timetable) return '';
+    const now = new Date();
+    const day = now.getDay(); // 0 = zo, 6 = za
+    const isWeekend = (day === 0 || day === 6);
+    const list = isWeekend ? (timetable.we || []) : (timetable.wd || []);
+    if (!list.length) return '';
+
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const upcoming = [];
+    for (const m of list) {
+      if (m >= nowMin) upcoming.push({ m, diff: m - nowMin });
+      if (upcoming.length === 5) break;
+    }
+    if (upcoming.length < 5) {
+      for (const m of list) {
+        upcoming.push({ m, diff: (1440 - nowMin) + m });
+        if (upcoming.length === 5) break;
+      }
+    }
+
+    const fmt = m => `${String(Math.floor(m / 60) % 24).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+    const items = upcoming.map((u, i) =>
+      i === 0 ? `<b>${fmt(u.m)}</b> (over ${u.diff} min)` : fmt(u.m)
+    ).join(', ');
+    const label = isWeekend ? 'weekend' : 'weekdag';
+
+    return `<div class="poi-note" style="background:#ecfeff;border-left-color:#06b6d4;">
+      🚆 <b>Treinen (${label}, ~${list.length}/dag):</b><br>${items}
+    </div>`;
+  }
 
   function buildPopupHtml(inter, title, srcType) {
     const key = getKey(inter.lat, inter.lon);
@@ -470,6 +505,12 @@
       : '';
     const noteHtml = poi && poi.note
       ? `<div class="poi-note">📝 ${escapeHtml(poi.note)}</div>`
+      : '';
+
+    const timetable = inter.t || (pointsByKey.get(key) ? pointsByKey.get(key).t : null);
+    const trainHtml = srcType === 'rail' ? formatTrainScheduleHtml(timetable) : '';
+    const radarLink = srcType === 'rail'
+      ? `<a href="https://www.trainradar24.eu/nl-be/" target="_blank" class="link-lp" style="background:#0891b2;">🚆 Live treinenkaart (Trainradar24)</a>`
       : '';
 
     const distVal = userLocation
@@ -497,6 +538,7 @@
         ${ratingHtml}
         ${addrHtml}
         ${noteHtml}
+        ${trainHtml}
         ${distHtml}
         <div>🌌 VIIRS licht: <b>${inter.v !== null && inter.v !== undefined ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
         <div>${srcType === 'rail' ? '🚆' : '🚦'} ${signalLabel}: <b>${inter.s ?? '-'}</b></div>
@@ -505,6 +547,7 @@
         <div class="popup-links">
           ${poiBtns}
           ${rejectBtn}
+          ${radarLink}
           <a href="${svUrl}" target="_blank" class="link-sv">👁️ Open Street View</a>
           <a href="${navUrl}" target="_blank" class="link-nav">🚗 Navigeer (Google Maps)</a>
           <a href="${lpUrl}" target="_blank" class="link-lp">🌌 Check Lichtvervuiling</a>
@@ -607,7 +650,7 @@
         L.circleMarker([inter.lat, inter.lon], {
           radius: 5, fillColor: color, color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
         })
-          .bindPopup(buildPopupHtml(inter, `Kruispunt (${inter.lat}, ${inter.lon})`, 'osm'))
+          .bindPopup(() => buildPopupHtml(inter, `Kruispunt (${inter.lat}, ${inter.lon})`, 'osm'))
           .addTo(markersLayer);
       }
     }
@@ -623,7 +666,7 @@
         L.circleMarker([inter.lat, inter.lon], {
           radius: 5, fillColor: '#d946ef', color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
         })
-          .bindPopup(buildPopupHtml(inter, '📸 Mapillary Traffic Light', 'mly'))
+          .bindPopup(() => buildPopupHtml(inter, '📸 Mapillary Traffic Light', 'mly'))
           .addTo(mapillaryLayer);
       }
     } else if (map.hasLayer(mapillaryLayer)) {
@@ -641,7 +684,7 @@
         L.circleMarker([inter.lat, inter.lon], {
           radius: 5, fillColor: '#06b6d4', color: '#fff', weight: 1, opacity: 1, fillOpacity: 0.9
         })
-          .bindPopup(buildPopupHtml(inter, `🚆 Spooroverweg (${inter.lat}, ${inter.lon})`, 'rail'))
+          .bindPopup(() => buildPopupHtml(inter, `🚆 Spooroverweg (${inter.lat}, ${inter.lon})`, 'rail'))
           .addTo(railLayer);
       }
     } else if (map.hasLayer(railLayer)) {
@@ -658,7 +701,7 @@
       L.circleMarker([poi.lat, poi.lon], {
         radius: 7, fillColor: '#ef4444', color: '#fde047', weight: 2.5, opacity: 1, fillOpacity: 0.95
       })
-        .bindPopup(buildPopupHtml(poi, title, srcType))
+        .bindPopup(() => buildPopupHtml(poi, title, srcType))
         .addTo(poisLayer);
     }
 
@@ -674,7 +717,7 @@
         L.circleMarker([rej.lat, rej.lon], {
           radius: 4, fillColor: '#6b7280', color: '#d1d5db', weight: 1, opacity: 0.8, fillOpacity: 0.65
         })
-          .bindPopup(buildPopupHtml(rej, title, srcType))
+          .bindPopup(() => buildPopupHtml(rej, title, srcType))
           .addTo(rejectedLayer);
       }
     } else if (map.hasLayer(rejectedLayer)) {
