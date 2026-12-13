@@ -3,6 +3,7 @@ import math
 import glob
 import os
 import socket
+import time
 from datetime import datetime, timezone
 import numpy as np
 import osmium
@@ -21,6 +22,10 @@ except ImportError:
     HAS_RASTERIO = False
 
 PBF_URL = "https://download.geofabrik.de/europe/belgium-latest.osm.pbf"
+PBF_MIRRORS = [
+    PBF_URL,
+    "https://download.openstreetmap.fr/extracts/europe/belgium-latest.osm.pbf",
+]
 PBF_FILE = "belgium-latest.osm.pbf"
 VIIRS_DIR = "viirs"
 MAPILLARY_CACHE = "mapillary_cache.json"
@@ -37,22 +42,38 @@ OVERLAY_W, OVERLAY_H = 2400, 1800
 
 
 def download_latest_pbf(url: str, dest: str):
-    headers = {}
+    urls = [url] + [m for m in PBF_MIRRORS if m != url]
+    headers = {"User-Agent": "kruispunten-be-dataset-builder/1.0"}
     if os.path.exists(dest):
         mtime = os.path.getmtime(dest)
         http_date = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
         headers["If-Modified-Since"] = http_date
 
-    print(f"Controleren op nieuwste OSM-data ({url})...")
-    with requests.get(url, headers=headers, stream=True, timeout=60) as r:
-        if r.status_code == 304:
-            print("Lokale OSM-data is al up-to-date.")
-            return
-        r.raise_for_status()
-        with open(dest, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                f.write(chunk)
-    print("Nieuwste belgium-latest.osm.pbf gedownload.")
+    for mirror_url in urls:
+        for attempt in range(1, 4):
+            try:
+                print(f"Controleren op nieuwste OSM-data ({mirror_url}, poging {attempt}/3)...")
+                with requests.get(mirror_url, headers=headers, stream=True, timeout=60) as r:
+                    if r.status_code == 304:
+                        print("Lokale OSM-data is al up-to-date.")
+                        return
+                    r.raise_for_status()
+                    tmp_path = dest + ".tmp"
+                    with open(tmp_path, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                    os.replace(tmp_path, dest)
+                print(f"Nieuwste belgium-latest.osm.pbf gedownload van {mirror_url}.")
+                return
+            except Exception as e:
+                print(f"Fout bij {mirror_url} (poging {attempt}/3): {e}")
+                time.sleep(5 * attempt)
+
+    if os.path.exists(dest):
+        print("Waarschuwing: alle mirrors onbereikbaar, bestaande lokale PBF wordt hergebruikt.")
+        return
+    raise RuntimeError("Kon belgium-latest.osm.pbf van geen enkele mirror downloaden.")
 
 
 def fetch_spw_wallonia_signals():
