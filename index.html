@@ -709,6 +709,26 @@
     applyFilters();
   }));
 
+    // Automatische sync met Google Sheets elke 5 minuten
+  const AUTO_SYNC_MS = 5 * 60 * 1000;
+  let lastSyncAt = Date.now();
+
+  async function autoSyncIfReady() {
+    // Sla over als het tabblad op de achtergrond staat, de modal open is of er al een sync loopt
+    if (document.hidden || modalOverlay.classList.contains('open') || btnSync.disabled) return;
+    lastSyncAt = Date.now();
+    await loadCloudState();
+  }
+
+  setInterval(autoSyncIfReady, AUTO_SYNC_MS);
+
+  // Sync ook direct wanneer je na >= 5 min terugkeert naar dit tabblad
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && Date.now() - lastSyncAt >= AUTO_SYNC_MS) {
+      autoSyncIfReady();
+    }
+  });
+  
   loadDataset();
 </script>
 
