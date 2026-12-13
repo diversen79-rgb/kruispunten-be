@@ -161,7 +161,7 @@
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
-  // === VUL HIER JOUW GOOGLE APPS SCRIPT WEB-APP URL IN ===
+  // === JOUW GOOGLE APPS SCRIPT WEB-APP URL ===
   const SHEET_API_URL = "https://script.google.com/macros/s/AKfycbyLMHGfqyoo74CpLwwqhrUbhNA5Zqd90s9QSpdKae0A9JEtudWdcvzW240oQhVAYQmVzw/exec";
 
   const POI_STORAGE_KEY = 'kruispunten_be_pois_v1';
@@ -203,6 +203,7 @@
   const pointsByKey = new Map();
   let pois = loadJsonStorage(POI_STORAGE_KEY);
   let rejected = loadJsonStorage(REJECTED_STORAGE_KEY);
+  let userLocation = null;
   let datasetMeta = "";
   let syncStatusText = "";
   let hasViirs = false;
@@ -240,6 +241,17 @@
 
   function getKey(lat, lon) {
     return `${lat},${lon}`;
+  }
+
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const R = 6371;
+    const toRad = d => d * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+              Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+              Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 10) / 10;
   }
 
   function loadJsonStorage(storageKey) {
@@ -313,7 +325,7 @@
       const res = await fetch(SHEET_API_URL, {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({ pin, action, key, item })
+        body: JSON.stringify({ pin, action, key, item, userLocation })
       });
       const data = await res.json();
       if (!data.ok) {
@@ -328,6 +340,7 @@
         return data;
       }
       syncStatusText = "☁️ Gesynchroniseerd";
+      applyFilters();
       return data;
     } catch (err) {
       syncStatusText = "⚠️ Offline (lokaal bewaard)";
@@ -376,10 +389,15 @@
     const base = pois[key] || pointsByKey.get(key) || rejected[key];
     if (!base) return;
 
+    const distKm = userLocation
+      ? haversineKm(userLocation.lat, userLocation.lon, base.lat, base.lon)
+      : (base.distance_km ?? null);
+
     const updatedPoi = {
       ...base,
       rating: activeModalRating,
-      note: noteInput.value.trim()
+      note: noteInput.value.trim(),
+      distance_km: distKm
     };
 
     pois[key] = updatedPoi;
@@ -391,7 +409,7 @@
 
     const res = await sendCloudAction("save_poi", key, updatedPoi);
     if (res && res.ok && res.geo) {
-      pois[key] = { ...pois[key], ...res.geo };
+      pois[key] = { ...pois[key], ...res.geo, distance_km: res.distance_km ?? pois[key].distance_km };
       saveLocalCache();
       applyFilters();
     }
@@ -444,6 +462,11 @@
       ? `<div class="poi-note">📝 ${escapeHtml(poi.note)}</div>`
       : '';
 
+    const distVal = userLocation
+      ? haversineKm(userLocation.lat, userLocation.lon, inter.lat, inter.lon)
+      : (poi && poi.distance_km != null ? poi.distance_km : null);
+    const distHtml = distVal !== null ? `<div>📏 Afstand: <b>${distVal} km</b></div>` : '';
+
     const poiBtns = poi
       ? `<button class="link-poi-edit" onclick="openPoiModal('${key}')">✏️ Bewerk score / opmerking</button>
          <button class="link-poi-del" onclick="deletePoi('${key}')">❌ Verwijder uit POIs</button>`
@@ -461,6 +484,7 @@
         ${ratingHtml}
         ${addrHtml}
         ${noteHtml}
+        ${distHtml}
         <div>🌌 VIIRS licht: <b>${inter.v !== null && inter.v !== undefined ? inter.v + ' nW/cm²/sr' : 'onbekend'}</b></div>
         <div>🚦 ${isMapillary ? 'AI-detecties' : 'Verkeerslicht-nodes'}: <b>${inter.s ?? '-'}</b></div>
         <div>💡 Lampen (150m): <b>${inter.l ?? '-'}</b></div>
@@ -662,8 +686,18 @@
 
   document.getElementById('btnLocate').addEventListener('click', () => {
     if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(pos => {
-      map.setView([pos.coords.latitude, pos.coords.longitude], 11);
+    navigator.geolocation.getCurrentPosition(async pos => {
+      userLocation = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+      map.setView([userLocation.lat, userLocation.lon], 11);
+      // Update lokale afstanden en popups
+      Object.values(pois).forEach(p => {
+        p.distance_km = haversineKm(userLocation.lat, userLocation.lon, p.lat, p.lon);
+      });
+      applyFilters();
+      // Werk de kolom "Huidige afstand" voor alle POIs bij in Google Sheets
+      if (Object.keys(pois).length > 0) {
+        await sendCloudAction("update_distances", null, null);
+      }
     });
   });
 
