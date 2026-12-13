@@ -32,6 +32,7 @@ MAPILLARY_CACHE = "mapillary_cache.json"
 OUTPUT_JSON = "belgium_intersections.json"
 
 SPW_MAPSERVER_URL = "https://geoservices.wallonie.be/arcgis/rest/services/MOBILITE/RES_ROUTIER_REGIONAL_PMQ/MapServer"
+INFRABEL_GEOOW_URL = "https://opendata.infrabel.be/api/explore/v2.1/catalog/datasets/geoow/exports/json"
 
 CLUSTER_RADIUS_M = 60.0
 SEARCH_RADIUS_M = 150.0
@@ -183,6 +184,51 @@ def fetch_awv_flanders_signals():
     return signals
 
 
+def fetch_infrabel_level_crossings():
+    """Haalt actieve spooroverwegen (met waarschuwingsverlichting/slagbomen) op via Infrabel Open Data."""
+    crossings = []
+    try:
+        print("Officiële Infrabel-spooroverwegen (geoow) ophalen...")
+        r = requests.get(
+            INFRABEL_GEOOW_URL,
+            headers={"User-Agent": "kruispunten-be/1.0"},
+            timeout=60,
+        )
+        r.raise_for_status()
+        records = r.json()
+
+        for rec in records:
+            # Filter op actieve signalisatie (sluit louter passieve overwegen zonder lichten uit)
+            sig_fields = [
+                str(rec.get(k, "")).lower()
+                for k in ("fld_actief_passief", "type_ow", "type_pn", "type_lc")
+                if rec.get(k) is not None
+            ]
+            sig_text = " ".join(sig_fields) if sig_fields else " ".join(str(v).lower() for v in rec.values() if isinstance(v, str))
+
+            is_passive = ("passie" in sig_text or "passive" in sig_text)
+            is_active = any(w in sig_text for w in ("actie", "active", "slagb", "barrier", "barri", "licht", "feu"))
+            if is_passive and not is_active:
+                continue
+
+            lat = lon = None
+            gp = rec.get("geo_point_2d") or rec.get("geopoint") or rec.get("coordinaten")
+            if isinstance(gp, dict) and "lat" in gp and "lon" in gp:
+                lat, lon = float(gp["lat"]), float(gp["lon"])
+            elif isinstance(gp, list) and len(gp) == 2:
+                lat, lon = float(gp[0]), float(gp[1])
+            elif rec.get("lat") is not None and rec.get("lon") is not None:
+                lat, lon = float(rec["lat"]), float(rec["lon"])
+
+            if lat is not None and lon is not None and BE_SOUTH <= lat <= BE_NORTH and BE_WEST <= lon <= BE_EAST:
+                crossings.append((lat, lon))
+
+        print(f"Infrabel: {len(crossings)} actieve spooroverwegen opgehaald.")
+    except Exception as e:
+        print(f"Waarschuwing: Infrabel-overwegen ophalen mislukt ({e}).")
+    return crossings
+
+
 def fetch_mapillary_traffic_lights():
     """Leest de wekelijks gesynchroniseerde Mapillary-detecties uit mapillary_cache.json."""
     if not os.path.exists(MAPILLARY_CACHE):
@@ -204,6 +250,7 @@ class BelgiumExtractor(osmium.SimpleHandler):
     def __init__(self):
         super().__init__()
         self.signals = []
+        self.rail_crossings = []
         self.lamps = []
         self.buildings = []
 
@@ -212,10 +259,25 @@ class BelgiumExtractor(osmium.SimpleHandler):
             return
         hw = n.tags.get("highway")
         cr = n.tags.get("crossing")
+        rw = n.tags.get("railway")
+
         if hw == "traffic_signals" or cr == "traffic_signals":
             self.signals.append((n.location.lat, n.location.lon))
         elif hw == "street_lamp":
             self.lamps.append((n.location.lat, n.location.lon))
+
+        if rw == "level_crossing":
+            c_light = n.tags.get("crossing:light", "")
+            c_barrier = n.tags.get("crossing:barrier", "")
+            c_bell = n.tags.get("crossing:bell", "")
+            c_act = n.tags.get("crossing:activation", "")
+            if (
+                c_light in ("yes", "both")
+                or c_barrier in ("yes", "half", "full", "double_half", "gate")
+                or c_bell == "yes"
+                or c_act == "automatic"
+            ):
+                self.rail_crossings.append((n.location.lat, n.location.lon))
 
     def way(self, w):
         if "building" in w.tags and len(w.nodes) > 0:
@@ -269,7 +331,7 @@ def cluster_signals(signals, radius_m):
 
 
 def enrich_clusters(clusters, lamp_tree, bldg_tree, viirs_file):
-    """Voegt lampen, gebouwen en VIIRS-waarden toe aan een lijst met geclusterde kruispunten."""
+    """Voegt lampen, gebouwen en VIIRS-waarden toe aan een lijst met geclusterde punten."""
     if not clusters:
         return
     cluster_xyz = latlon_to_xyz([(c["lat"], c["lon"]) for c in clusters])
@@ -344,10 +406,13 @@ def get_newest_viirs_tif():
 def main():
     download_latest_pbf(PBF_URL, PBF_FILE)
 
-    print("OSM-bestand inlezen (verkeerslichten, straatlampen, gebouwen)...")
+    print("OSM-bestand inlezen (verkeerslichten, overwegen, straatlampen, gebouwen)...")
     handler = BelgiumExtractor()
     handler.apply_file(PBF_FILE, locations=True)
-    print(f"OSM: {len(handler.signals)} verkeerslichten, {len(handler.lamps)} lampen, {len(handler.buildings)} gebouwen.")
+    print(
+        f"OSM: {len(handler.signals)} verkeerslichten, {len(handler.rail_crossings)} actieve overwegen, "
+        f"{len(handler.lamps)} lampen, {len(handler.buildings)} gebouwen."
+    )
 
     # Officiële overheidsdatabanken (Wallonië SPW + Vlaanderen AWV)
     spw_signals = fetch_spw_wallonia_signals()
@@ -377,6 +442,13 @@ def main():
     enrich_clusters(mly_clusters, lamp_tree, bldg_tree, viirs_file)
     print(f"Unieke Mapillary-kruispunten: {len(mly_clusters)}")
 
+    # 3. Aparte Spooroverwegen-laag (Infrabel geoow + OSM actieve overwegen)
+    infrabel_raw = fetch_infrabel_level_crossings()
+    rail_raw = handler.rail_crossings + infrabel_raw
+    rail_clusters = cluster_signals(rail_raw, CLUSTER_RADIUS_M)
+    enrich_clusters(rail_clusters, lamp_tree, bldg_tree, viirs_file)
+    print(f"Unieke spooroverwegen met waarschuwingslichten: {len(rail_clusters)}")
+
     output = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "viirs_source": viirs_name,
@@ -386,6 +458,8 @@ def main():
         "intersections": clusters,
         "mapillary_count": len(mly_clusters),
         "mapillary_intersections": mly_clusters,
+        "rail_count": len(rail_clusters),
+        "rail_crossings": rail_clusters,
     }
 
     with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
