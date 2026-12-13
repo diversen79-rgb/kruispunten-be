@@ -1,10 +1,13 @@
+import csv
+import glob
+import io
 import json
 import math
-import glob
 import os
 import socket
 import time
-from datetime import datetime, timezone
+import zipfile
+from datetime import datetime, timedelta, timezone
 import numpy as np
 import osmium
 import requests
@@ -33,6 +36,10 @@ OUTPUT_JSON = "belgium_intersections.json"
 
 SPW_MAPSERVER_URL = "https://geoservices.wallonie.be/arcgis/rest/services/MOBILITE/RES_ROUTIER_REGIONAL_PMQ/MapServer"
 INFRABEL_GEOOW_URL = "https://opendata.infrabel.be/api/explore/v2.1/catalog/datasets/geoow/exports/json"
+NMBS_GTFS_URL = os.environ.get(
+    "NMBS_GTFS_URL",
+    "https://gtfs.flatturtle.cloud/sncb-nmbs/_latest/sncb-nmbs-gtfs.zip",
+)
 
 CLUSTER_RADIUS_M = 60.0
 SEARCH_RADIUS_M = 150.0
@@ -227,6 +234,169 @@ def fetch_infrabel_level_crossings():
     except Exception as e:
         print(f"Waarschuwing: Infrabel-overwegen ophalen mislukt ({e}).")
     return crossings
+
+
+def _parse_gtfs_time_min(t_str):
+    parts = t_str.strip().split(":")
+    if len(parts) < 2:
+        return None
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def _active_services_for_date(zf, target_date):
+    ymd = target_date.strftime("%Y%m%d")
+    weekday_cols = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    day_col = weekday_cols[target_date.weekday()]
+    active = set()
+
+    if "calendar.txt" in zf.namelist():
+        with zf.open("calendar.txt") as f:
+            for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+                if row.get("start_date", "") <= ymd <= row.get("end_date", "") and row.get(day_col) == "1":
+                    active.add(row["service_id"])
+
+    if "calendar_dates.txt" in zf.namelist():
+        with zf.open("calendar_dates.txt") as f:
+            for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+                if row.get("date") == ymd:
+                    if row.get("exception_type") == "1":
+                        active.add(row["service_id"])
+                    elif row.get("exception_type") == "2":
+                        active.discard(row["service_id"])
+    return active
+
+
+def enrich_rail_with_gtfs(rail_clusters):
+    """Koppelt geschatte NMBS-treindootochten (weekdag + weekend) aan elke spooroverweg."""
+    if not rail_clusters:
+        return
+    try:
+        print(f"NMBS GTFS-dienstregeling ophalen ({NMBS_GTFS_URL})...")
+        r = requests.get(NMBS_GTFS_URL, headers={"User-Agent": "kruispunten-be/1.0"}, timeout=90)
+        r.raise_for_status()
+        zf = zipfile.ZipFile(io.BytesIO(r.content))
+    except Exception as e:
+        print(f"Waarschuwing: NMBS GTFS ophalen mislukt ({e}). Overwegen blijven zonder dienstregeling.")
+        return
+
+    # Kies eerstkomende woensdag (weekdag) en zondag (weekend)
+    today = datetime.now(timezone.utc).date()
+    next_wed = today + timedelta(days=(2 - today.weekday()) % 7 or 7)
+    next_sun = today + timedelta(days=(6 - today.weekday()) % 7 or 7)
+
+    wd_services = _active_services_for_date(zf, next_wed)
+    we_services = _active_services_for_date(zf, next_sun)
+    needed_services = wd_services | we_services
+
+    # 1. Haltes inlezen
+    stops = {}
+    with zf.open("stops.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            try:
+                stops[row["stop_id"]] = (float(row["stop_lat"]), float(row["stop_lon"]))
+            except (ValueError, KeyError):
+                continue
+
+    # 2. Actieve ritten (trips) selecteren
+    trip_flags = {}
+    with zf.open("trips.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            sid = row.get("service_id")
+            if sid in needed_services:
+                trip_flags[row["trip_id"]] = (sid in wd_services, sid in we_services)
+
+    # 3. Stop-tijden groeperen per rit
+    trip_stops = {}
+    with zf.open("stop_times.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            tid = row.get("trip_id")
+            if tid not in trip_flags:
+                continue
+            sid = row.get("stop_id")
+            if sid not in stops:
+                continue
+            dep = _parse_gtfs_time_min(row.get("departure_time", ""))
+            arr = _parse_gtfs_time_min(row.get("arrival_time", ""))
+            if dep is None or arr is None:
+                continue
+            seq = int(row.get("stop_sequence", 0))
+            trip_stops.setdefault(tid, []).append((seq, sid, arr, dep))
+
+    # 4. Projecteer overwegen naar lokale meters (voor snelle segment-matching)
+    cos_lat = math.cos(math.radians(50.5))
+    m_per_deg_lat = 111320.0
+    m_per_deg_lon = 111320.0 * cos_lat
+
+    c_xy = np.array([
+        [(c["lon"] - BE_WEST) * m_per_deg_lon, (c["lat"] - BE_SOUTH) * m_per_deg_lat]
+        for c in rail_clusters
+    ])
+    stop_xy = {
+        sid: ((lon - BE_WEST) * m_per_deg_lon, (lat - BE_SOUTH) * m_per_deg_lat)
+        for sid, (lat, lon) in stops.items()
+    }
+
+    # Cache: welke overwegen liggen op segment (stopA, stopB) -> [(crossing_idx, fractie_t)]
+    seg_cache = {}
+    wd_times = [set() for _ in rail_clusters]
+    we_times = [set() for _ in rail_clusters]
+
+    for tid, seq_list in trip_stops.items():
+        seq_list.sort(key=lambda x: x[0])
+        is_wd, is_we = trip_flags[tid]
+
+        for i in range(len(seq_list) - 1):
+            _, s_a, _, dep_a = seq_list[i]
+            _, s_b, arr_b, _ = seq_list[i + 1]
+            dt = arr_b - dep_a
+            if dt <= 0 or dt > 120:
+                continue
+
+            seg_key = (s_a, s_b)
+            matches = seg_cache.get(seg_key)
+            if matches is None:
+                ax, ay = stop_xy[s_a]
+                bx, by = stop_xy[s_b]
+                dx, dy = bx - ax, by - ay
+                seg_len2 = dx * dx + dy * dy
+                matches = []
+                if seg_len2 > 100.0:
+                    seg_len = math.sqrt(seg_len2)
+                    # Ruimere marge bij lange IC-trajecten zonder tussenstops
+                    max_dist = 2000.0 if seg_len > 15000.0 else 900.0
+                    min_x, max_x = min(ax, bx) - max_dist, max(ax, bx) + max_dist
+                    min_y, max_y = min(ay, by) - max_dist, max(ay, by) + max_dist
+
+                    cand = np.where(
+                        (c_xy[:, 0] >= min_x) & (c_xy[:, 0] <= max_x) &
+                        (c_xy[:, 1] >= min_y) & (c_xy[:, 1] <= max_y)
+                    )[0]
+                    for idx in cand:
+                        px, py = c_xy[idx]
+                        t = ((px - ax) * dx + (py - ay) * dy) / seg_len2
+                        if 0.0 <= t <= 1.0:
+                            proj_x, proj_y = ax + t * dx, ay + t * dy
+                            dist = math.hypot(px - proj_x, py - proj_y)
+                            if dist <= max_dist:
+                                matches.append((int(idx), t))
+                seg_cache[seg_key] = matches
+
+            for idx, t in matches:
+                pass_min = int(round(dep_a + t * dt)) % 1440
+                if is_wd:
+                    wd_times[idx].add(pass_min)
+                if is_we:
+                    we_times[idx].add(pass_min)
+
+    matched_count = 0
+    for idx, c in enumerate(rail_clusters):
+        wd = sorted(wd_times[idx])
+        we = sorted(we_times[idx])
+        if wd or we:
+            c["t"] = {"wd": wd, "we": we}
+            matched_count += 1
+
+    print(f"NMBS GTFS gekoppeld aan {matched_count}/{len(rail_clusters)} spooroverwegen.")
 
 
 def fetch_mapillary_traffic_lights():
@@ -442,11 +612,12 @@ def main():
     enrich_clusters(mly_clusters, lamp_tree, bldg_tree, viirs_file)
     print(f"Unieke Mapillary-kruispunten: {len(mly_clusters)}")
 
-    # 3. Aparte Spooroverwegen-laag (Infrabel geoow + OSM actieve overwegen)
+    # 3. Aparte Spooroverwegen-laag (Infrabel geoow + OSM actieve overwegen + NMBS GTFS)
     infrabel_raw = fetch_infrabel_level_crossings()
     rail_raw = handler.rail_crossings + infrabel_raw
     rail_clusters = cluster_signals(rail_raw, CLUSTER_RADIUS_M)
     enrich_clusters(rail_clusters, lamp_tree, bldg_tree, viirs_file)
+    enrich_rail_with_gtfs(rail_clusters)
     print(f"Unieke spooroverwegen met waarschuwingslichten: {len(rail_clusters)}")
 
     output = {
