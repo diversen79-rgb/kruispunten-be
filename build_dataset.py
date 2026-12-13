@@ -523,6 +523,11 @@ def enrich_clusters(clusters, lamp_tree, bldg_tree, viirs_file):
         c["lon"] = round(c["lon"], 5)
 
 
+def lat_to_mercator_y(lat_deg):
+    lat_rad = np.radians(lat_deg)
+    return np.log(np.tan(np.pi / 4.0 + lat_rad / 2.0))
+
+
 def save_points_overlay(coords, filename, rgba_color, thicken=False):
     img = np.zeros((OVERLAY_H, OVERLAY_W, 4), dtype=np.uint8)
     if coords:
@@ -531,8 +536,12 @@ def save_points_overlay(coords, filename, rgba_color, thicken=False):
         mask = (lons >= BE_WEST) & (lons <= BE_EAST) & (lats >= BE_SOUTH) & (lats <= BE_NORTH)
         lats, lons = lats[mask], lons[mask]
 
-        px = ((lons - BE_WEST) / (BE_EAST - BE_WEST) * (OVERLAY_W - 1)).astype(int)
-        py = ((BE_NORTH - lats) / (BE_NORTH - BE_SOUTH) * (OVERLAY_H - 1)).astype(int)
+        y_north = lat_to_mercator_y(BE_NORTH)
+        y_south = lat_to_mercator_y(BE_SOUTH)
+        y_pts = lat_to_mercator_y(lats)
+
+        px = np.clip(np.round((lons - BE_WEST) / (BE_EAST - BE_WEST) * (OVERLAY_W - 1)).astype(int), 0, OVERLAY_W - 1)
+        py = np.clip(np.round((y_north - y_pts) / (y_north - y_south) * (OVERLAY_H - 1)).astype(int), 0, OVERLAY_H - 1)
 
         img[py, px] = rgba_color
         if thicken:
